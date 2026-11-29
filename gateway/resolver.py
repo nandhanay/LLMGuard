@@ -54,6 +54,8 @@ class AliasResolver:
 
             parts = cleaned.split()
             if len(parts) >= 2:
+                if honorific:
+                    aliases.append(cleaned)
                 first_name = parts[0]
                 last_name = parts[-1]
                 # Keep names of length >= 3 to avoid matching random initials

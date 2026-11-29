@@ -244,3 +244,111 @@ class TestSessionDeletion:
         # Verify history is gone
         assert "s_del" not in _session_histories
 
+
+# ── Document Upload ──────────────────────────────────────────
+
+class TestUploadEndpoint:
+    """Test POST /upload, preview, download, and follow-up Q&A."""
+
+    def test_upload_txt_sanitizes_and_downloads(self, client: TestClient):
+        content = b"Tenant Priya Sharma, email priya@test.com, PAN AADPE7873B."
+        response = client.post(
+            "/upload",
+            files={"file": ("lease.txt", content, "text/plain")},
+            data={"session_id": "s_up"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["filename"] == "lease.txt"
+        assert data["had_pii"] is True
+        assert data["entities_found"] >= 2
+        assert "Priya Sharma" not in data["sanitized_preview"]
+        assert "priya@test.com" not in data["sanitized_preview"]
+        assert data["download_url"] == f"/upload/download/{data['doc_id']}"
+
+        # Preview endpoint
+        prev_resp = client.get(f"/upload/preview/{data['doc_id']}")
+        assert prev_resp.status_code == 200
+        assert "Priya Sharma" not in prev_resp.json()["sanitized_text"]
+
+        # Download endpoint
+        dl_resp = client.get(data["download_url"])
+        assert dl_resp.status_code == 200
+        assert "Priya Sharma" not in dl_resp.text
+
+    @patch("httpx.AsyncClient.post")
+    def test_upload_with_question_and_followup(self, mock_post, client: TestClient):
+        mock_post.return_value = mock_ollama_response(
+            "The tenant is PERSON_1 with email EMAIL_ADDRESS_1."
+        )
+        content = b"Tenant Rahul Sharma, email rahul@test.com."
+        resp = client.post(
+            "/upload",
+            files={"file": ("doc.txt", content, "text/plain")},
+            data={"session_id": "s_qa", "question": "Who is the tenant?"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["answer"] is not None
+        assert "Rahul Sharma" in data["answer"]
+        assert "PERSON_1" not in data["answer"]
+
+        # Ensure raw PII was NOT sent to Ollama
+        sent_payload = mock_post.call_args.kwargs.get("json")
+        sent_content = sent_payload["messages"][-1]["content"]
+        assert "Rahul Sharma" not in sent_content
+        assert "rahul@test.com" not in sent_content
+
+        # Follow-up question endpoint
+        ask_resp = client.post(
+            f"/upload/{data['doc_id']}/ask",
+            json={"question": "Repeat the email"},
+        )
+        assert ask_resp.status_code == 200
+        assert "rahul@test.com" in ask_resp.json()["answer"]
+
+    def test_upload_rejects_unsupported_type(self, client: TestClient):
+        resp = client.post(
+            "/upload",
+            files={"file": ("bad.exe", b"binary", "application/octet-stream")},
+            data={"session_id": "s_bad"},
+        )
+        assert resp.status_code == 400
+
+    @patch("httpx.AsyncClient.post")
+    def test_upload_sanitizes_question_and_doc_separately(self, mock_post, client: TestClient):
+        mock_post.return_value = mock_ollama_response("Summary for PERSON_1.")
+        content = b"Tenant Rahul Sharma, PAN AADPE7873B."
+        resp = client.post(
+            "/upload",
+            files={"file": ("doc.txt", content, "text/plain")},
+            data={
+                "session_id": "s_sep",
+                "question": "Check PAN for Rahul Sharma",
+                "analyze": "true",
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "Rahul Sharma" not in data["sanitized_text"]
+        assert "Rahul Sharma" not in data["sanitized_question"]
+        assert "PERSON_1" in data["sanitized_text"]
+        assert "PERSON_1" in data["sanitized_question"]
+        assert "Rahul Sharma" in data["answer"]
+
+    @patch("httpx.AsyncClient.post")
+    def test_upload_analyze_without_question(self, mock_post, client: TestClient):
+        mock_post.return_value = mock_ollama_response("Document summary for PERSON_1.")
+        content = b"Tenant Rahul Sharma."
+        resp = client.post(
+            "/upload",
+            files={"file": ("doc.txt", content, "text/plain")},
+            data={"session_id": "s_auto", "analyze": "true"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["sanitized_question"] is None
+        assert "Rahul Sharma" in data["answer"]
+
+
+

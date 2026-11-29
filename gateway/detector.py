@@ -248,17 +248,27 @@ class PIIDetector:
             score_threshold=self.score_threshold,
         )
 
-        # Convert to our DetectionResult dataclass with matched text
-        detections = [
-            DetectionResult(
-                entity_type=r.entity_type,
-                text=text[r.start : r.end],
-                start=r.start,
-                end=r.end,
-                score=round(r.score, 4),
+        # Convert to our DetectionResult dataclass with matched text,
+        # trimming accidental multiline NER over-matches (e.g., "Priya Sharma\n- Email").
+        detections: list[DetectionResult] = []
+        for r in raw_results:
+            matched = text[r.start : r.end]
+            end = r.end
+            if r.entity_type in ("PERSON", "LOCATION", "ORGANIZATION") and ("\n" in matched or "\r" in matched):
+                first_line = matched.splitlines()[0].rstrip(" \t-:.,;")
+                if len(first_line) < 2:
+                    continue
+                matched = first_line
+                end = r.start + len(matched)
+            detections.append(
+                DetectionResult(
+                    entity_type=r.entity_type,
+                    text=matched,
+                    start=r.start,
+                    end=end,
+                    score=round(r.score, 4),
+                )
             )
-            for r in raw_results
-        ]
 
         # Sort by position first, then by descending score for overlaps
         detections.sort(key=lambda d: (d.start, -d.score))
