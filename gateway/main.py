@@ -29,10 +29,17 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
+from dotenv import load_dotenv
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_ENV_PATH = _REPO_ROOT / ".env"
+if _ENV_PATH.is_file():
+    load_dotenv(dotenv_path=_ENV_PATH, override=False)
 
 import httpx
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.sessions import SessionMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -50,6 +57,19 @@ from gateway.document import (
     generate_doc_id,
     MAX_FILE_SIZE,
     ALLOWED_EXTENSIONS,
+)
+from gateway.auth import (
+    auth_router,
+    require_user,
+    verify_doc_owner,
+    record_doc_owner,
+    User,
+    is_auth_enabled,
+    is_dev_login_enabled,
+    is_google_configured,
+    get_frontend_url,
+    get_oauth_redirect_uri,
+    get_auth_secret_key,
 )
 
 # ── Logging (never logs PII) ─────────────────────────────────
@@ -386,6 +406,25 @@ async def lifespan(app: FastAPI):
     logger.info("Detector ready (threshold=%.2f)", SCORE_THRESHOLD)
     logger.info("Vault initialized at %s", DB_PATH)
     logger.info("Ollama target: %s (model=%s)%s", OLLAMA_BASE_URL, OLLAMA_MODEL, mock_status)
+
+    auth_on = is_auth_enabled()
+    dev_on = is_dev_login_enabled()
+    google_ok = is_google_configured()
+    frontend_url = get_frontend_url()
+    redirect_uri = get_oauth_redirect_uri()
+    logger.info(
+        "Auth config: auth_enabled=%s, dev_login=%s, google_configured=%s, frontend_url=%s, redirect_uri=%s",
+        auth_on,
+        dev_on,
+        google_ok,
+        frontend_url,
+        redirect_uri,
+    )
+    if auth_on and not google_ok and not dev_on:
+        logger.error(
+            "Authentication is ENABLED but neither Google OAuth credentials (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET) nor LLMGUARD_DEV_LOGIN are configured!"
+        )
+
     logger.info("Privacy Gateway started.")
 
     yield
@@ -406,24 +445,39 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+cors_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
+if get_frontend_url() not in cors_origins:
+    cors_origins.append(get_frontend_url())
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=get_auth_secret_key(),
+    session_cookie="oauth_state",
+    same_site="lax",
+    https_only=False,
+    max_age=600,
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+app.include_router(auth_router, prefix="/auth", tags=["auth"])
+
 
 # ── POST /chat ────────────────────────────────────────────────
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+async def chat(request: ChatRequest, user: User = Depends(require_user)):
     """
     Process a user message through the privacy pipeline.
 
@@ -690,6 +744,7 @@ async def upload_document(
     session_id: str = Form(default="session-1"),
     question: str = Form(default=""),
     analyze: bool = Form(default=False),
+    user: User = Depends(require_user),
 ):
     """
     Upload a document (PDF, DOCX, TXT) for PII detection and sanitization.
@@ -767,6 +822,7 @@ async def upload_document(
         page_count=page_count,
         chunks_count=len(chunks),
     )
+    record_doc_owner(doc_id, user)
 
     # ── Optional Chat Message Sanitization + Policy Check ─────
     detector: PIIDetector = app.state.detector
@@ -878,12 +934,13 @@ async def upload_document(
 # ── POST /upload/{doc_id}/ask ─────────────────────────────────
 
 @app.post("/upload/{doc_id}/ask", response_model=DocQuestionResponse)
-async def ask_uploaded_document(doc_id: str, request: DocQuestionRequest):
+async def ask_uploaded_document(doc_id: str, request: DocQuestionRequest, user: User = Depends(require_user)):
     """Ask a follow-up question about an already-uploaded sanitized document."""
     t_start = time.perf_counter()
     doc = get_sanitized_doc(doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
+    verify_doc_owner(doc_id, user)
 
     transformer: TextTransformer = app.state.transformer
     q_san = transformer.sanitize(request.question.strip(), session_id=doc.session_id, turn_number=0)
@@ -907,11 +964,12 @@ async def ask_uploaded_document(doc_id: str, request: DocQuestionRequest):
 # ── GET /upload/download/{doc_id} ─────────────────────────────
 
 @app.get("/upload/download/{doc_id}")
-async def download_sanitized_document(doc_id: str):
+async def download_sanitized_document(doc_id: str, user: User = Depends(require_user)):
     """Download the sanitized version of a previously uploaded document."""
     doc = get_sanitized_doc(doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
+    verify_doc_owner(doc_id, user)
 
     # Return as plain text with download headers
     safe_name = Path(doc.filename).stem + "_sanitized.txt"
@@ -926,11 +984,12 @@ async def download_sanitized_document(doc_id: str):
 # ── GET /upload/preview/{doc_id} ──────────────────────────────
 
 @app.get("/upload/preview/{doc_id}")
-async def preview_sanitized_document(doc_id: str):
+async def preview_sanitized_document(doc_id: str, user: User = Depends(require_user)):
     """Get the full sanitized text of an uploaded document."""
     doc = get_sanitized_doc(doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found.")
+    verify_doc_owner(doc_id, user)
 
     return {
         "doc_id": doc.doc_id,

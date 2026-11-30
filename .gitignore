@@ -27,6 +27,7 @@ env/
 *.db
 *.sqlite
 *.sqlite3
+gateway/auth/users.db
 
 # Data directories (raw data should not be committed)
 data/raw/*

@@ -145,6 +145,70 @@ In mock mode, `POST /chat` still runs real Presidio PII detection, policy blocki
 
 ---
 
+## Enabling Authentication
+
+LLMGuard includes an isolated, additive authentication package powered by Google OAuth2 / OpenID Connect and secure, signed JWT session cookies.
+
+Authentication is disabled by default (`LLMGUARD_AUTH_ENABLED=0`). When disabled, the application runs with an anonymous local developer identity and all tests pass unchanged.
+
+### 1. Configure Google Cloud Console
+
+1. Navigate to the **[Google Cloud Console](https://console.cloud.google.com/)** and select or create your project.
+2. Go to **APIs & Services** > **OAuth consent screen**:
+   - Select **External** (or Internal for Google Workspace orgs).
+   - Fill in the required app name and support email.
+   - Add scopes: `openid`, `.../auth/userinfo.email`, and `.../auth/userinfo.profile`.
+   - Add test users if testing in external mode without verification.
+3. Go to **APIs & Services** > **Credentials**:
+   - Click **Create Credentials** > **OAuth client ID**.
+   - Application type: **Web application**.
+   - Name: `LLMGuard Web Client`.
+   - **Authorized JavaScript origins**:
+     - `http://localhost:5173`
+     - `http://localhost:8000`
+   - **Authorized redirect URIs**:
+     - `http://localhost:8000/auth/callback`
+4. Copy your **Client ID** and **Client Secret**.
+
+### 2. Configure Environment (`.env`)
+
+Copy `.env.example` to `.env`:
+
+```bash
+cp .env.example .env
+```
+
+Set the authentication variables:
+
+```ini
+# Enable authentication enforcement
+LLMGUARD_AUTH_ENABLED=1
+
+# Google OAuth2 Credentials
+GOOGLE_CLIENT_ID=your-google-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-google-client-secret
+OAUTH_REDIRECT_URI=http://localhost:8000/auth/callback
+
+# Secret key for signing session tokens (32+ random characters)
+AUTH_SECRET_KEY=your-strong-random-secret-key-32-chars-min!
+
+# Optional: Restrict access to specific email domains (comma-separated)
+ALLOWED_EMAIL_DOMAINS=company.com,enterprise.org
+```
+
+### 3. Quick Demo Without Google Credentials (Dev Login)
+
+To test the full authenticated flow without setting up Google Cloud Console credentials, enable `LLMGUARD_DEV_LOGIN=1`:
+
+```ini
+LLMGUARD_AUTH_ENABLED=1
+LLMGUARD_DEV_LOGIN=1
+```
+
+This exposes `POST /auth/dev-login` on the login card, allowing you to sign in with any email (subject to `ALLOWED_EMAIL_DOMAINS` if set). This mode is **never enabled by default**.
+
+---
+
 ## API Endpoints
 
 | Method | Endpoint | Description |
