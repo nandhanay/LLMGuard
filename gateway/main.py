@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 import re
 import time
+import uuid
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -40,7 +41,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from gateway.detector import PIIDetector
@@ -71,6 +72,12 @@ from gateway.auth import (
     get_oauth_redirect_uri,
     get_auth_secret_key,
 )
+from gateway.chats import (
+    chats_router,
+    chat_store,
+    get_max_conversations_per_user,
+    get_max_messages_per_conversation,
+)
 
 # ── Logging (never logs PII) ─────────────────────────────────
 
@@ -98,6 +105,7 @@ def is_mock_llm_enabled() -> bool:
 # In-memory store of sanitized messages per session.
 # Only sanitized text is stored — never raw user input.
 _session_histories: dict[str, list[dict[str, str]]] = {}
+_legacy_session_to_conv: dict[tuple[str, str], str] = {}
 
 MAX_HISTORY_TURNS = 20  # Keep last N messages per session
 
@@ -317,6 +325,7 @@ class ChatRequest(BaseModel):
                             description="Session identifier")
     message: str = Field(..., min_length=1, max_length=10000,
                          description="User message")
+    conversation_id: Optional[str] = Field(None, description="Optional conversation identifier")
 
 
 class ChatResponse(BaseModel):
@@ -328,6 +337,7 @@ class ChatResponse(BaseModel):
     entity_types: dict[str, int] = {}
     inspection_safe: bool = True
     processing_time_ms: float
+    conversation_id: Optional[str] = None
 
 
 class UploadResponse(BaseModel):
@@ -472,6 +482,7 @@ app.add_middleware(
 )
 
 app.include_router(auth_router, prefix="/auth", tags=["auth"])
+app.include_router(chats_router, prefix="/conversations", tags=["conversations"])
 
 
 # ── POST /chat ────────────────────────────────────────────────
@@ -481,22 +492,63 @@ async def chat(request: ChatRequest, user: User = Depends(require_user)):
     """
     Process a user message through the privacy pipeline.
 
-    1. Detect PII in the message
-    2. Replace PII with session-consistent placeholders
-    3. Send sanitized message to Ollama (or smart mock)
-    4. Restore placeholders in the response
-    5. Return the final response
+    1. Resolve or create conversation (with per-user limits & ownership)
+    2. Scope session identifier per user and conversation
+    3. Detect PII and sanitize message
+    4. Auto-title new conversations from sanitized prompt
+    5. Send sanitized text to Ollama (or smart mock)
+    6. Restore placeholders in response & inspect
+    7. Persist messages in chat store
+    8. Return response with conversation_id
     """
     t_start = time.perf_counter()
 
     transformer: TextTransformer = app.state.transformer
     http_client: httpx.AsyncClient = app.state.http_client
 
-    session_id = request.session_id
     raw_message = request.message
+    conversation_id = request.conversation_id
+    is_new_conversation = False
+
+    if conversation_id:
+        conv = chat_store.get_conversation(conversation_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        if conv["user_id"] != user.id:
+            raise HTTPException(status_code=403, detail="Access denied")
+        if is_auth_enabled():
+            msg_limit = get_max_messages_per_conversation()
+            if chat_store.count_messages(conversation_id) >= msg_limit:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "message_limit_reached",
+                        "limit": msg_limit,
+                        "detail": {"error": "message_limit_reached", "limit": msg_limit},
+                    },
+                )
+    else:
+        if is_auth_enabled():
+            conv_limit = get_max_conversations_per_user()
+            if chat_store.count_conversations(user.id) >= conv_limit:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "chat_limit_reached",
+                        "limit": conv_limit,
+                        "detail": {"error": "chat_limit_reached", "limit": conv_limit},
+                    },
+                )
+        is_new_conversation = True
+        conversation_id = str(uuid.uuid4())
+        conv_key = (user.id, request.session_id)
+        _legacy_session_to_conv[conv_key] = conversation_id
+
+    # Scope the placeholder vault/session id per user AND conversation
+    scoped_session_id = f"{user.id}:{conversation_id}"
 
     # ── Step 1: Detect PII & Policy Evaluation ─────────────────
-    turn_number = len(_session_histories.get(session_id, [])) // 2 + 1
+    turn_number = len(_session_histories.get(scoped_session_id, [])) // 2 + 1
 
     detector: PIIDetector = app.state.detector
     policy: PolicyEngine = getattr(app.state, "policy", None) or PolicyEngine("policies/default.yaml")
@@ -505,12 +557,12 @@ async def chat(request: ChatRequest, user: User = Depends(require_user)):
     decision = policy.evaluate(initial_detections)
 
     if decision.is_blocked:
-        logger.warning("session=%s turn=%d BLOCKED: %s", session_id, turn_number, decision.block_reason)
+        logger.warning("session=%s turn=%d BLOCKED: %s", scoped_session_id, turn_number, decision.block_reason)
         audit_logger = getattr(app.state, "audit_logger", None)
         if audit_logger:
             audit_logger.log_event(
                 event_type="request_blocked",
-                session_id=session_id,
+                session_id=scoped_session_id,
                 data={
                     "turn": turn_number,
                     "entities_found": len(initial_detections),
@@ -522,27 +574,45 @@ async def chat(request: ChatRequest, user: User = Depends(require_user)):
     # ── Step 2: Sanitize Message ──────────────────────────────
     sanitization = transformer.sanitize(
         text=raw_message,
-        session_id=session_id,
+        session_id=scoped_session_id,
         turn_number=turn_number,
     )
 
     sanitized_message = sanitization.sanitized_text
 
+    # Auto-title newly created conversation from first ~40 chars of sanitized text
+    if is_new_conversation:
+        auto_title = sanitized_message[:40].strip() or "New chat"
+        chat_store.create_conversation(user_id=user.id, title=auto_title, conv_id=conversation_id)
+
     # Log audit-safe summary (never raw PII)
     audit = sanitization.get_audit_summary()
     logger.info(
         "session=%s turn=%d entities=%d types=%s",
-        session_id, turn_number, audit["entities_found"], audit["entity_types"],
+        scoped_session_id, turn_number, audit["entities_found"], audit["entity_types"],
     )
 
     # ── Step 3: Build conversation history (sanitized only) ───
-    if session_id not in _session_histories:
-        _session_histories[session_id] = []
-
-    history = _session_histories[session_id]
+    if not is_auth_enabled() and not request.conversation_id and request.session_id in _session_histories:
+        history = _session_histories[request.session_id]
+    else:
+        if scoped_session_id not in _session_histories:
+            if request.conversation_id:
+                past_msgs = chat_store.get_messages(conversation_id)
+                _session_histories[scoped_session_id] = [
+                    {"role": m["role"], "content": m["sanitized_content"] or m["content"]}
+                    for m in past_msgs
+                ]
+            else:
+                _session_histories[scoped_session_id] = []
+        history = _session_histories[scoped_session_id]
 
     # Add sanitized user message to history
     history.append({"role": "user", "content": sanitized_message})
+
+    # Keep legacy session_id key mapped in _session_histories for compatibility with tests
+    if request.session_id:
+        _session_histories[request.session_id] = history
 
     # Trim history to max turns
     if len(history) > MAX_HISTORY_TURNS:
@@ -590,14 +660,14 @@ async def chat(request: ChatRequest, user: User = Depends(require_user)):
     # ── Step 5: Inspect response & restore placeholders ────────
     inspector: Optional[ResponseInspector] = getattr(app.state, "inspector", None)
     if inspector:
-        inspection = inspector.inspect(llm_reply, session_id=session_id)
+        inspection = inspector.inspect(llm_reply, session_id=scoped_session_id)
         restored_reply = transformer.restore(
             llm_reply,
-            session_id=session_id,
+            session_id=scoped_session_id,
             placeholders_to_restore=inspection.safe_placeholders_to_restore,
         )
     else:
-        restored_reply = transformer.restore(llm_reply, session_id=session_id)
+        restored_reply = transformer.restore(llm_reply, session_id=scoped_session_id)
         inspection = None
 
     # ── Step 6: Log audit event (safe, no raw PII) ────────────
@@ -607,7 +677,7 @@ async def chat(request: ChatRequest, user: User = Depends(require_user)):
     if audit_logger:
         audit_logger.log_event(
             event_type="chat_turn",
-            session_id=session_id,
+            session_id=scoped_session_id,
             data={
                 "turn": turn_number,
                 "entities_found": sanitization.entities_found,
@@ -618,15 +688,29 @@ async def chat(request: ChatRequest, user: User = Depends(require_user)):
             },
         )
 
-    # ── Step 7: Return response ───────────────────────────────
+    # ── Step 7: Persist Messages in Chat History Store ────────
+    chat_store.add_message(
+        conv_id=conversation_id,
+        role="user",
+        content=raw_message,
+        sanitized_content=sanitized_message,
+    )
+    chat_store.add_message(
+        conv_id=conversation_id,
+        role="assistant",
+        content=restored_reply,
+        sanitized_content=llm_reply,
+    )
 
+    # ── Step 8: Return response ───────────────────────────────
     logger.info(
         "session=%s turn=%d completed in %.0fms",
-        session_id, turn_number, elapsed_ms,
+        scoped_session_id, turn_number, elapsed_ms,
     )
 
     return ChatResponse(
-        session_id=session_id,
+        session_id=request.session_id,
+        conversation_id=conversation_id,
         reply=restored_reply,
         sanitized_prompt=sanitized_message,
         pii_detected=sanitization.had_pii,
@@ -1047,6 +1131,16 @@ async def delete_session(session_id: str):
     deleted = vault.delete_session(session_id)
     history_existed = session_id in _session_histories
     _session_histories.pop(session_id, None)
+
+    for key in list(_legacy_session_to_conv.keys()):
+        if key[1] == session_id:
+            cid = _legacy_session_to_conv.pop(key, None)
+            if cid:
+                scoped_id = f"{key[0]}:{cid}"
+                deleted += vault.delete_session(scoped_id)
+                if scoped_id in _session_histories:
+                    history_existed = True
+                    _session_histories.pop(scoped_id, None)
 
     logger.info("session=%s deleted mappings=%d history=%s",
                 session_id, deleted, history_existed)

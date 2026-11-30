@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import {
   fetchAuthMe,
   logoutUser,
@@ -6,6 +6,21 @@ import {
   getGoogleLoginUrl,
   setOnUnauthorized,
 } from '../api';
+
+export const AuthContext = createContext(null);
+
+export function useAuthContext() {
+  const context = useContext(AuthContext);
+  if (!context) {
+    return {
+      user: null,
+      authEnabled: false,
+      logout: () => {},
+      refreshAuth: () => {},
+    };
+  }
+  return context;
+}
 
 export function useAuth() {
   const [user, setUser] = useState(null);

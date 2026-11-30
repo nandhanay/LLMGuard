@@ -1,12 +1,51 @@
 const API_BASE = import.meta.env.VITE_API_URL || '/api';
 
 export class GatewayError extends Error {
-  constructor(message, status, code = 'ERROR') {
+  constructor(message, status, code = 'ERROR', data = null) {
     super(message);
     this.name = 'GatewayError';
     this.status = status;
     this.code = code;
+    this.data = data;
   }
+}
+
+export class ChatLimitError extends Error {
+  constructor(limit = 20, message = null) {
+    super(message || `You've reached the limit of ${limit} chats`);
+    this.name = 'ChatLimitError';
+    this.status = 409;
+    this.code = 'CHAT_LIMIT_REACHED';
+    this.limit = limit;
+  }
+}
+
+export class MessageLimitError extends Error {
+  constructor(limit = 100, message = null) {
+    super(message || 'This chat is full. Start a new one.');
+    this.name = 'MessageLimitError';
+    this.status = 409;
+    this.code = 'MESSAGE_LIMIT_REACHED';
+    this.limit = limit;
+  }
+}
+
+function parseLimitError(data, status) {
+  if (status !== 409) return null;
+  const error =
+    (typeof data?.error === 'string' && data.error) ||
+    (typeof data?.detail?.error === 'string' && data.detail.error) ||
+    (typeof data?.detail === 'string' && data.detail) ||
+    '';
+  const limit = data?.limit ?? data?.detail?.limit ?? null;
+
+  if (error === 'chat_limit_reached') {
+    return new ChatLimitError(limit);
+  }
+  if (error === 'message_limit_reached') {
+    return new MessageLimitError(limit);
+  }
+  return null;
 }
 
 let onUnauthorizedHandler = null;
@@ -32,19 +71,32 @@ export async function fetchHealth() {
   return res.json();
 }
 
-export async function sendChat(sessionId, message) {
+export async function sendChat(sessionId, message, conversationId = null) {
+  const payload = { session_id: sessionId, message };
+  if (conversationId) {
+    payload.conversation_id = conversationId;
+  }
   const res = await fetch(`${API_BASE}/chat`, {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, message }),
+    body: JSON.stringify(payload),
   });
 
   const data = await res.json().catch(() => ({}));
 
   if (!res.ok) {
     if (res.status === 401) handle401();
-    const detail = data.detail || `Request failed with status ${res.status}`;
+
+    const limitErr = parseLimitError(data, res.status);
+    if (limitErr) throw limitErr;
+
+    const detail =
+      (typeof data.detail === 'string' && data.detail) ||
+      (typeof data.error === 'string' && data.error) ||
+      (data.detail?.message) ||
+      `Request failed with status ${res.status}`;
+
     const code =
       res.status === 403
         ? 'POLICY_BLOCKED'
@@ -53,7 +105,7 @@ export async function sendChat(sessionId, message) {
           : res.status === 503 || res.status === 504 || res.status === 502
             ? 'OLLAMA_UNAVAILABLE'
             : 'API_ERROR';
-    throw new GatewayError(detail, res.status, code);
+    throw new GatewayError(detail, res.status, code, data);
   }
 
   return data;
@@ -78,14 +130,20 @@ export async function uploadDocument(sessionId, file, question = '', analyze = t
 
   if (!res.ok) {
     if (res.status === 401) handle401();
-    const detail = data.detail || `Upload failed with status ${res.status}`;
+    const limitErr = parseLimitError(data, res.status);
+    if (limitErr) throw limitErr;
+
+    const detail =
+      (typeof data.detail === 'string' && data.detail) ||
+      (typeof data.error === 'string' && data.error) ||
+      `Upload failed with status ${res.status}`;
     const code =
       res.status === 403
         ? 'POLICY_BLOCKED'
         : res.status === 401
           ? 'UNAUTHORIZED'
           : 'UPLOAD_ERROR';
-    throw new GatewayError(detail, res.status, code);
+    throw new GatewayError(detail, res.status, code, data);
   }
 
   return data;
@@ -186,3 +244,80 @@ export function getGoogleLoginUrl() {
   }
   return `${API_BASE}/auth/login`;
 }
+
+// ── Conversations API Functions ──────────────────────────────────
+
+export async function fetchConversations() {
+  const res = await fetch(`${API_BASE}/conversations`, {
+    credentials: 'include',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401) handle401();
+    throw new GatewayError(data.detail || 'Failed to fetch conversations', res.status, 'FETCH_CONVERSATIONS_ERROR', data);
+  }
+  return data;
+}
+
+export async function createConversation(title = 'New chat') {
+  const res = await fetch(`${API_BASE}/conversations`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401) handle401();
+    const limitErr = parseLimitError(data, res.status);
+    if (limitErr) throw limitErr;
+
+    const detail =
+      (typeof data.detail === 'string' && data.detail) ||
+      (typeof data.error === 'string' && data.error) ||
+      'Failed to create conversation';
+    throw new GatewayError(detail, res.status, 'CREATE_CONVERSATION_ERROR', data);
+  }
+  return data;
+}
+
+export async function fetchConversation(conversationId) {
+  const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}`, {
+    credentials: 'include',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401) handle401();
+    throw new GatewayError(data.detail || 'Failed to fetch conversation', res.status, 'FETCH_CONVERSATION_ERROR', data);
+  }
+  return data;
+}
+
+export async function renameConversation(conversationId, title) {
+  const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}`, {
+    method: 'PATCH',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401) handle401();
+    throw new GatewayError(data.detail || 'Failed to rename conversation', res.status, 'RENAME_CONVERSATION_ERROR', data);
+  }
+  return data;
+}
+
+export async function deleteConversation(conversationId) {
+  const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401) handle401();
+    throw new GatewayError(data.detail || 'Failed to delete conversation', res.status, 'DELETE_CONVERSATION_ERROR', data);
+  }
+  return data;
+}
+

@@ -28,6 +28,7 @@ env/
 *.sqlite
 *.sqlite3
 gateway/auth/users.db
+gateway/chats/chats.db
 
 # Data directories (raw data should not be committed)
 data/raw/*

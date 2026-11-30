@@ -6,9 +6,11 @@ import {
   ChevronUp,
   Clock,
   Download,
+  Edit2,
   Eye,
   FileText,
-  Lock,
+  LogOut,
+  Menu,
   MessageSquare,
   Paperclip,
   Plus,
@@ -26,11 +28,18 @@ import {
   deleteSession,
   fetchHealth,
   GatewayError,
+  ChatLimitError,
+  MessageLimitError,
   getDocumentPreview,
   getDownloadUrl,
   sendChat,
   uploadDocument,
+  fetchConversations,
+  fetchConversation,
+  renameConversation,
+  deleteConversation,
 } from './api';
+import { useAuthContext } from './auth/useAuth';
 import './App.css';
 
 const PRESET_PROMPTS = [
@@ -114,10 +123,37 @@ function mergeEntityCounts(a = {}, b = {}) {
   return merged;
 }
 
+function formatRelativeTime(dateString) {
+  if (!dateString) return '';
+  const date = new Date(dateString.endsWith('Z') ? dateString : dateString + 'Z');
+  const now = new Date();
+  const diffSec = Math.floor((now - date) / 1000);
+  if (diffSec < 60) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays === 1) return 'Yesterday';
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
 export default function App() {
-  const [sessions, setSessions] = useState(['session-1']);
-  const [activeSession, setActiveSession] = useState('session-1');
-  const [messagesBySession, setMessagesBySession] = useState({ 'session-1': [] });
+  const { user, logout } = useAuthContext();
+
+  const [conversations, setConversations] = useState([]);
+  const [activeConversationId, setActiveConversationId] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [usage, setUsage] = useState({ count: 0, limit: 20 });
+  const [chatLimitModal, setChatLimitModal] = useState({ open: false, pendingAction: null });
+  const [isChatFull, setIsChatFull] = useState(false);
+  const [editingId, setEditingId] = useState(null);
+  const [editingTitle, setEditingTitle] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mobileUserMenuOpen, setMobileUserMenuOpen] = useState(false);
+
   const [input, setInput] = useState('');
   const [attachedFile, setAttachedFile] = useState(null);
   const [dragOver, setDragOver] = useState(false);
@@ -131,6 +167,17 @@ export default function App() {
 
   const endRef = useRef(null);
   const fileInputRef = useRef(null);
+  const textareaRef = useRef(null);
+  const activeConversationIdRef = useRef(null);
+
+  useEffect(() => {
+    activeConversationIdRef.current = activeConversationId;
+  }, [activeConversationId]);
+
+  const showToast = useCallback((text, type = 'info') => {
+    setToast({ text, type });
+    setTimeout(() => setToast({ text: '', type: '' }), 5000);
+  }, []);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -143,6 +190,19 @@ export default function App() {
     }
   }, []);
 
+  const loadConversations = useCallback(async () => {
+    try {
+      const data = await fetchConversations();
+      setConversations(data.conversations || []);
+      if (data.usage) {
+        setUsage(data.usage);
+      }
+    } catch {
+      // Ignore if auth is still bootstrapping
+    }
+  }, []);
+
+  // Poll health and load conversations on mount
   useEffect(() => {
     let active = true;
     const poll = async () => {
@@ -169,44 +229,148 @@ export default function App() {
     };
   }, []);
 
-  const activeMessages = messagesBySession[activeSession] || [];
+  // Reload conversations when user session changes
+  useEffect(() => {
+    setConversations([]);
+    setMessages([]);
+    setActiveConversationId(null);
+    setIsChatFull(false);
+    loadConversations();
+  }, [user?.id, loadConversations]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeMessages.length, sending]);
-
-  const showToast = useCallback((text, type = 'info') => {
-    setToast({ text, type });
-    setTimeout(() => setToast({ text: '', type: '' }), 5000);
-  }, []);
-
-  const appendMessage = (sessionId, msg) => {
-    setMessagesBySession((prev) => ({
-      ...prev,
-      [sessionId]: [...(prev[sessionId] || []), msg],
-    }));
-  };
+  }, [messages.length, sending]);
 
   const toggleTrace = (id) => {
     setExpandedTraces((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const handleCreateSession = () => {
-    const nextId = `session-${sessions.length + 1}`;
-    setSessions((prev) => [...prev, nextId]);
-    setMessagesBySession((prev) => ({ ...prev, [nextId]: [] }));
-    setActiveSession(nextId);
+  const handleNewChat = () => {
+    activeConversationIdRef.current = null;
+    setActiveConversationId(null);
+    setMessages([]);
+    setInput('');
     setAttachedFile(null);
+    setExpandedTraces({});
+    setIsChatFull(false);
+    setConfirmDeleteId(null);
+    setEditingId(null);
+    setMobileMenuOpen(false);
+    textareaRef.current?.focus();
+  };
+
+  const handleSelectConversation = async (convId) => {
+    if (convId === activeConversationIdRef.current) return;
+    activeConversationIdRef.current = convId;
+    setActiveConversationId(convId);
+    setAttachedFile(null);
+    setExpandedTraces({});
+    setIsChatFull(false);
+    setConfirmDeleteId(null);
+    setEditingId(null);
+    setMobileMenuOpen(false);
+
+    try {
+      const data = await fetchConversation(convId);
+      const msgs = (data.messages || []).map((m) => ({
+        id: m.id || crypto.randomUUID(),
+        role: m.role,
+        text: m.content,
+        sanitizedPrompt: m.sanitized_content,
+        sanitizedDocument: null,
+        piiDetected: Boolean(m.sanitized_content && m.sanitized_content !== m.content),
+        entitiesFound: 0,
+        processingTimeMs: null,
+      }));
+      setMessages(msgs);
+      if (msgs.length >= 100) {
+        setIsChatFull(true);
+      }
+    } catch (err) {
+      showToast(err.message || 'Failed to load conversation messages', 'error');
+    }
+  };
+
+  const handleStartRename = (conv, e) => {
+    e.stopPropagation();
+    setEditingId(conv.id);
+    setEditingTitle(conv.title);
+  };
+
+  const handleSaveRename = async (convId) => {
+    if (!editingTitle.trim()) {
+      setEditingId(null);
+      return;
+    }
+    try {
+      const updated = await renameConversation(convId, editingTitle.trim());
+      setConversations((prev) =>
+        prev.map((c) => (c.id === convId ? { ...c, title: updated.title } : c))
+      );
+    } catch (err) {
+      showToast(err.message || 'Failed to rename chat', 'error');
+    } finally {
+      setEditingId(null);
+    }
+  };
+
+  const handleDeleteConversation = async (convId, e) => {
+    if (e) e.stopPropagation();
+    try {
+      await deleteConversation(convId);
+      setConversations((prev) => prev.filter((c) => c.id !== convId));
+      setUsage((prev) => ({ ...prev, count: Math.max(0, prev.count - 1) }));
+      if (activeConversationId === convId) {
+        handleNewChat();
+      }
+      showToast('Conversation deleted', 'info');
+    } catch (err) {
+      showToast(err.message || 'Failed to delete chat', 'error');
+    } finally {
+      setConfirmDeleteId(null);
+    }
+  };
+
+  const oldestConversation =
+    conversations.length > 0
+      ? [...conversations].sort(
+          (a, b) => new Date(a.created_at) - new Date(b.created_at)
+        )[0]
+      : null;
+
+  const handleModalDeleteChat = async (convId) => {
+    try {
+      await deleteConversation(convId);
+      setConversations((prev) => prev.filter((c) => c.id !== convId));
+      setUsage((prev) => ({ ...prev, count: Math.max(0, prev.count - 1) }));
+      if (activeConversationId === convId) {
+        handleNewChat();
+      }
+      const pending = chatLimitModal.pendingAction;
+      setChatLimitModal({ open: false, pendingAction: null });
+      if (pending) {
+        await pending();
+      }
+    } catch (err) {
+      showToast(err.message || 'Failed to delete chat', 'error');
+    }
+  };
+
+  const handleDeleteOldestAndContinue = async () => {
+    if (!oldestConversation) return;
+    await handleModalDeleteChat(oldestConversation.id);
   };
 
   const handleWipeSession = async () => {
     setWiping(true);
+    const sessionToWipe = activeConversationId || 's1';
     try {
-      const res = await deleteSession(activeSession);
-      setMessagesBySession((prev) => ({ ...prev, [activeSession]: [] }));
+      const res = await deleteSession(sessionToWipe);
+      setMessages([]);
       setAttachedFile(null);
       showToast(
-        `Cleared ${activeSession}: ${res.mappings_deleted} vault mapping(s) deleted.`,
+        `Cleared session: ${res.mappings_deleted} vault mapping(s) deleted.`,
         'success'
       );
     } catch (err) {
@@ -214,6 +378,16 @@ export default function App() {
     } finally {
       setWiping(false);
     }
+  };
+
+  const handleLogout = async () => {
+    setConversations([]);
+    setMessages([]);
+    setActiveConversationId(null);
+    setInput('');
+    setAttachedFile(null);
+    setIsChatFull(false);
+    await logout();
   };
 
   const validateAndAttachFile = useCallback(
@@ -260,84 +434,143 @@ export default function App() {
     }
   };
 
-  const sendMessageOrDocument = async (overrideText = null) => {
+  const sendMessageOrDocument = async (overrideText = null, overrideFile = null) => {
     const trimmed = (overrideText !== null ? overrideText : input).trim();
-    const fileToSend = overrideText !== null ? null : attachedFile;
+    const fileToSend = overrideText !== null ? overrideFile : attachedFile;
 
-    if ((!trimmed && !fileToSend) || sending) return;
+    if ((!trimmed && !fileToSend) || sending || isChatFull) return;
 
-    const currentSession = activeSession;
-    if (overrideText === null) {
-      setInput('');
-      setAttachedFile(null);
-    }
+    setInput('');
+    setAttachedFile(null);
 
-    appendMessage(currentSession, {
-      id: crypto.randomUUID(),
-      role: 'user',
-      text: trimmed,
-      attachment: fileToSend
-        ? { name: fileToSend.name, size: fileToSend.size }
-        : null,
-    });
+    const userMsgId = crypto.randomUUID();
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: userMsgId,
+        role: 'user',
+        text: trimmed,
+        attachment: fileToSend
+          ? { name: fileToSend.name, size: fileToSend.size }
+          : null,
+      },
+    ]);
 
     setSending(true);
     try {
       if (fileToSend) {
-        const data = await uploadDocument(currentSession, fileToSend, trimmed, true);
+        const sessionId = activeConversationId || crypto.randomUUID();
+        const data = await uploadDocument(sessionId, fileToSend, trimmed, true);
         const totalEntities = data.entities_found + (data.question_entities_found || 0);
         const combinedCounts = mergeEntityCounts(
           data.entity_counts,
           data.question_entity_counts
         );
 
-        appendMessage(currentSession, {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          text:
-            data.answer ||
-            `Scanned ${data.filename}: ${data.entities_found} sensitive entities detected and masked.`,
-          piiDetected: totalEntities > 0,
-          entitiesFound: totalEntities,
-          entityTypes: combinedCounts,
-          processingTimeMs: data.processing_time_ms,
-          sanitizedPrompt: data.sanitized_question,
-          sanitizedDocument: data.sanitized_text,
-          docInfo: {
-            docId: data.doc_id,
-            filename: data.filename,
-            downloadUrl: getDownloadUrl(data.doc_id),
-            pageCount: data.page_count,
-            chunksCount: data.chunks_count,
-            docEntities: data.entities_found,
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            text:
+              data.answer ||
+              `Scanned ${data.filename}: ${data.entities_found} sensitive entities detected and masked.`,
+            piiDetected: totalEntities > 0,
+            entitiesFound: totalEntities,
+            entityTypes: combinedCounts,
+            processingTimeMs: data.processing_time_ms,
+            sanitizedPrompt: data.sanitized_question,
+            sanitizedDocument: data.sanitized_text,
+            docInfo: {
+              docId: data.doc_id,
+              filename: data.filename,
+              downloadUrl: getDownloadUrl(data.doc_id),
+              pageCount: data.page_count,
+              chunksCount: data.chunks_count,
+              docEntities: data.entities_found,
+            },
           },
-        });
+        ]);
       } else {
-        const data = await sendChat(currentSession, trimmed);
-        appendMessage(currentSession, {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          text: data.reply,
-          sanitizedPrompt: data.sanitized_prompt,
-          piiDetected: data.pii_detected,
-          entitiesFound: data.entities_found,
-          entityTypes: data.entity_types || {},
-          processingTimeMs: data.processing_time_ms,
-        });
+        const currentConvId = activeConversationIdRef.current;
+        const sessionId = currentConvId || crypto.randomUUID();
+        const data = await sendChat(sessionId, trimmed, currentConvId);
+
+        if (data.conversation_id && !currentConvId) {
+          activeConversationIdRef.current = data.conversation_id;
+          setActiveConversationId(data.conversation_id);
+          const autoTitle = (data.sanitized_prompt || trimmed).slice(0, 40).trim() || 'New chat';
+          const newConv = {
+            id: data.conversation_id,
+            title: autoTitle,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          };
+          setConversations((prev) => [newConv, ...prev.filter((c) => c.id !== data.conversation_id)]);
+          setUsage((prev) => ({ ...prev, count: prev.count + 1 }));
+        } else if (data.conversation_id) {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === data.conversation_id
+                ? { ...c, updated_at: new Date().toISOString() }
+                : c
+            )
+          );
+        }
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            text: data.reply,
+            sanitizedPrompt: data.sanitized_prompt,
+            piiDetected: data.pii_detected,
+            entitiesFound: data.entities_found,
+            entityTypes: data.entity_types || {},
+            processingTimeMs: data.processing_time_ms,
+          },
+        ]);
       }
     } catch (err) {
-      if (err instanceof GatewayError && err.code === 'POLICY_BLOCKED') {
-        appendMessage(currentSession, {
-          id: crypto.randomUUID(),
-          role: 'blocked',
-          text: err.message,
+      if (err instanceof ChatLimitError || err?.code === 'CHAT_LIMIT_REACHED') {
+        // Remove locally appended user message and open limit modal
+        setMessages((prev) => prev.filter((m) => m.id !== userMsgId));
+        setInput(trimmed);
+        setAttachedFile(fileToSend);
+        if (err.limit) {
+          setUsage((prev) => ({ ...prev, limit: err.limit }));
+        }
+        setChatLimitModal({
+          open: true,
+          pendingAction: async () => {
+            await sendMessageOrDocument(trimmed, fileToSend);
+          },
         });
+      } else if (err instanceof MessageLimitError || err?.code === 'MESSAGE_LIMIT_REACHED') {
+        setMessages((prev) => prev.filter((m) => m.id !== userMsgId));
+        setInput(trimmed);
+        setAttachedFile(fileToSend);
+        setIsChatFull(true);
+        showToast('This chat is full. Start a new one.', 'error');
+      } else if (err instanceof GatewayError && err.code === 'POLICY_BLOCKED') {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: 'blocked',
+            text: err.message,
+          },
+        ]);
       } else {
-        appendMessage(currentSession, {
-          id: crypto.randomUUID(),
-          role: 'error',
-          text: err.message || 'Failed to reach LLMGuard gateway.',
-        });
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: 'error',
+            text: err.message || 'Failed to reach LLMGuard gateway.',
+          },
+        ]);
       }
     } finally {
       setSending(false);
@@ -374,10 +607,23 @@ export default function App() {
       ? 'ok'
       : 'degraded';
 
+  const userDisplayName = user?.name || user?.email?.split('@')[0] || 'Developer';
+  const userInitial = userDisplayName.charAt(0).toUpperCase();
+  const activeChat = conversations.find((c) => c.id === activeConversationId);
+  const activeTitle = activeChat ? activeChat.title : 'New Chat';
+
   return (
     <div className="layout">
+      {/* ── Mobile Backdrop ── */}
+      {mobileMenuOpen && (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
       {/* ── Sidebar ── */}
-      <aside className="sidebar">
+      <aside className={`sidebar ${mobileMenuOpen ? 'mobile-open' : ''}`}>
         <div className="brand">
           <div className="brand-icon">
             <Shield size={19} />
@@ -388,44 +634,127 @@ export default function App() {
           </div>
         </div>
 
-        <div>
+        {/* 1) New chat button */}
+        <button
+          className="new-chat-btn"
+          type="button"
+          onClick={handleNewChat}
+        >
+          <Plus size={16} />
+          <span>New chat</span>
+        </button>
+
+        {/* Scrollable middle section: Recent chats, upload, presets, wipe */}
+        <div className="sidebar-scrollable">
+          {/* 2) Conversation list */}
+        <div className="conversations-section">
           <div className="section-header">
-            <span>Sessions</span>
-            <button className="icon-btn" onClick={handleCreateSession} type="button">
-              <Plus size={14} /> New
-            </button>
+            <span>Recent Chats</span>
+            {/* 3) Usage indicator */}
+            <span className="usage-indicator">
+              {usage.count} / {usage.limit} chats
+            </span>
           </div>
 
-          <div className="session-list">
-            {sessions.map((id) => (
-              <button
-                key={id}
-                type="button"
-                className={`session-item ${id === activeSession ? 'active' : ''}`}
-                onClick={() => {
-                  setActiveSession(id);
-                  setAttachedFile(null);
-                }}
-              >
-                <span>{id}</span>
-                <span className="session-count">
-                  {(messagesBySession[id] || []).length}
-                </span>
-              </button>
-            ))}
-          </div>
+          <div className="conversations-scroll">
+            {conversations.length === 0 ? (
+              <div style={{ padding: '12px 6px', fontSize: '0.75rem', color: 'var(--muted)' }}>
+                No saved chats yet.
+              </div>
+            ) : (
+              conversations.map((c) => {
+                const isActive = c.id === activeConversationId;
+                const isEditing = c.id === editingId;
+                const isConfirming = c.id === confirmDeleteId;
 
-          <button
-            className="wipe-btn"
-            type="button"
-            onClick={handleWipeSession}
-            disabled={wiping}
-          >
-            <Trash2 size={14} />
-            {wiping ? 'Wiping...' : 'Wipe Session Vault'}
-          </button>
+                return (
+                  <div
+                    key={c.id}
+                    className={`conversation-item ${isActive ? 'active' : ''}`}
+                    onClick={() => handleSelectConversation(c.id)}
+                  >
+                    <div className="conversation-info">
+                      {isEditing ? (
+                        <input
+                          className="inline-rename-input"
+                          value={editingTitle}
+                          autoFocus
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setEditingTitle(e.target.value)}
+                          onBlur={() => handleSaveRename(c.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleSaveRename(c.id);
+                            if (e.key === 'Escape') setEditingId(null);
+                          }}
+                        />
+                      ) : (
+                        <span
+                          className="conversation-title"
+                          onDoubleClick={(e) => handleStartRename(c, e)}
+                          title={`${c.title} (Double-click to rename)`}
+                        >
+                          {c.title}
+                        </span>
+                      )}
+                      <span className="conversation-time">
+                        {formatRelativeTime(c.updated_at || c.created_at)}
+                      </span>
+                    </div>
+
+                    <div className="conversation-actions" onClick={(e) => e.stopPropagation()}>
+                      {isConfirming ? (
+                        <div className="confirm-delete-inline">
+                          <span>Delete?</span>
+                          <button
+                            type="button"
+                            className="confirm-btn-yes"
+                            onClick={(e) => handleDeleteConversation(c.id, e)}
+                          >
+                            Yes
+                          </button>
+                          <button
+                            type="button"
+                            className="confirm-btn-no"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteId(null);
+                            }}
+                          >
+                            No
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="conv-action-btn"
+                            title="Rename"
+                            onClick={(e) => handleStartRename(c, e)}
+                          >
+                            <Edit2 size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="conv-action-btn delete-hover"
+                            title="Delete"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteId(c.id);
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
 
+        {/* Document Upload */}
         <div>
           <div className="section-header">
             <span>Document Upload</span>
@@ -443,6 +772,7 @@ export default function App() {
           </button>
         </div>
 
+        {/* 4) Demo Presets (below history list) */}
         <div>
           <div className="section-header">
             <span>Demo Presets</span>
@@ -453,7 +783,10 @@ export default function App() {
                 key={preset.title}
                 type="button"
                 className="preset-btn"
-                onClick={() => setInput(preset.text)}
+                onClick={() => {
+                  setInput(preset.text);
+                  setMobileMenuOpen(false);
+                }}
               >
                 <span className={`preset-title ${preset.danger ? 'danger' : ''}`}>
                   {preset.title}
@@ -464,13 +797,42 @@ export default function App() {
           </div>
         </div>
 
-        <div className="sidebar-footer">
-          <Lock size={12} />
-          <span>Raw PII never leaves the gateway</span>
+        <button
+          className="wipe-btn"
+          type="button"
+          onClick={handleWipeSession}
+          disabled={wiping}
+        >
+          <Trash2 size={14} />
+          {wiping ? 'Wiping...' : 'Wipe Session Vault'}
+        </button>
+        </div>
+
+        {/* 5) User Footer pinned to bottom */}
+        <div className="sidebar-user-footer">
+          <div className="sidebar-user-profile" title={user?.email ? `Signed in as ${user.email}` : ''}>
+            <div className="sidebar-user-avatar">
+              {user?.picture ? (
+                <img src={user.picture} alt={userDisplayName} referrerPolicy="no-referrer" />
+              ) : (
+                userInitial
+              )}
+            </div>
+            <span className="sidebar-user-email">{user?.email || userDisplayName}</span>
+          </div>
+          <button
+            type="button"
+            className="sidebar-signout-btn"
+            onClick={handleLogout}
+            title="Sign out of LLMGuard"
+          >
+            <LogOut size={13} />
+            <span>Sign out</span>
+          </button>
         </div>
       </aside>
 
-      {/* ── Unified ChatGPT-Style Main Workspace ── */}
+      {/* ── Main Workspace ── */}
       <main
         className="main"
         onDrop={handleDrop}
@@ -488,34 +850,78 @@ export default function App() {
         )}
 
         <header className="topbar">
-          <div className="topbar-left">
+          <div className="topbar-left" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <button
+              className="icon-btn mobile-menu-btn"
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              title="Open menu"
+            >
+              <Menu size={16} />
+            </button>
             <span className="session-pill">
               <MessageSquare size={14} />
-              <span>Protected Chat &amp; Document Analysis</span>
+              <span>Protected Chat</span>
               <span className="session-divider">|</span>
-              <strong>{activeSession}</strong>
+              <strong style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {activeTitle}
+              </strong>
             </span>
           </div>
 
-          <div className="health-group">
-            <span className={`health-pill ${healthStatus}`}>
-              {healthStatus === 'ok' ? (
-                <CheckCircle2 size={14} />
-              ) : (
-                <AlertTriangle size={14} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div className="health-group">
+              <span className={`health-pill ${healthStatus}`}>
+                {healthStatus === 'ok' ? (
+                  <CheckCircle2 size={14} />
+                ) : (
+                  <AlertTriangle size={14} />
+                )}
+                {healthError
+                  ? 'Gateway Offline'
+                  : `${health?.status || '...'} | ${health?.ollama_model || ''}`}
+              </span>
+              <button
+                className="icon-btn"
+                type="button"
+                onClick={refreshHealth}
+                title="Refresh gateway health"
+              >
+                <RefreshCw size={14} />
+              </button>
+            </div>
+
+            {/* Mobile User Avatar & Dropdown (under 768px) */}
+            <div className="mobile-user-avatar-wrapper">
+              <button
+                type="button"
+                className="mobile-user-avatar"
+                onClick={() => setMobileUserMenuOpen((prev) => !prev)}
+                title={user?.email || 'User menu'}
+              >
+                {user?.picture ? (
+                  <img src={user.picture} alt={userDisplayName} referrerPolicy="no-referrer" />
+                ) : (
+                  userInitial
+                )}
+              </button>
+              {mobileUserMenuOpen && (
+                <div className="mobile-user-dropdown">
+                  <div className="mobile-dropdown-email">{user?.email || userDisplayName}</div>
+                  <button
+                    type="button"
+                    className="mobile-dropdown-signout"
+                    onClick={() => {
+                      setMobileUserMenuOpen(false);
+                      handleLogout();
+                    }}
+                  >
+                    <LogOut size={13} />
+                    <span>Sign out</span>
+                  </button>
+                </div>
               )}
-              {healthError
-                ? 'Gateway Offline'
-                : `${health?.status || '...'} | ${health?.ollama_model || ''}`}
-            </span>
-            <button
-              className="icon-btn"
-              type="button"
-              onClick={refreshHealth}
-              title="Refresh gateway health"
-            >
-              <RefreshCw size={14} />
-            </button>
+            </div>
           </div>
         </header>
 
@@ -534,7 +940,7 @@ export default function App() {
 
         <div className="messages">
           <div className="chat-lane">
-            {activeMessages.length === 0 && (
+            {messages.length === 0 && (
               <div className="empty-state">
                 <div className="empty-badge">
                   <Sparkles size={20} />
@@ -573,7 +979,7 @@ export default function App() {
               </div>
             )}
 
-            {activeMessages.map((m) => (
+            {messages.map((m) => (
               <div key={m.id} className={`msg-row ${m.role}`}>
                 <div className="msg-header">
                   <div className={`avatar avatar-${m.role}`}>
@@ -659,10 +1065,12 @@ export default function App() {
                         </>
                       )}
 
-                      <span className="meta-badge">
-                        <Clock size={12} />
-                        {m.processingTimeMs}ms
-                      </span>
+                      {m.processingTimeMs !== null && (
+                        <span className="meta-badge">
+                          <Clock size={12} />
+                          {m.processingTimeMs}ms
+                        </span>
+                      )}
 
                       {(m.sanitizedPrompt || m.sanitizedDocument) && (
                         <button
@@ -748,7 +1156,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* ── ChatGPT-Style Composer with Inline File Chip ── */}
+        {/* ── Composer with Chat Full Banner ── */}
         <div className="composer-wrap">
           <input
             ref={fileInputRef}
@@ -757,6 +1165,23 @@ export default function App() {
             onChange={handleFileSelect}
             style={{ display: 'none' }}
           />
+
+          {isChatFull && (
+            <div className="chat-full-banner">
+              <div className="chat-full-banner-text">
+                <AlertTriangle size={16} />
+                <strong>This chat is full. Start a new one.</strong>
+              </div>
+              <button
+                type="button"
+                className="chat-full-new-btn"
+                onClick={handleNewChat}
+              >
+                <Plus size={13} />
+                <span>New chat</span>
+              </button>
+            </div>
+          )}
 
           <form className="composer-card" onSubmit={handleSend}>
             {attachedFile && (
@@ -784,27 +1209,32 @@ export default function App() {
                 type="button"
                 className={`attach-btn ${attachedFile ? 'has-file' : ''}`}
                 title="Attach PDF, DOCX, or TXT"
+                disabled={isChatFull}
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Paperclip size={18} />
               </button>
 
               <textarea
+                ref={textareaRef}
                 rows={1}
                 value={input}
+                disabled={isChatFull}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={
-                  attachedFile
-                    ? 'Optional: ask a question about this document (or press Send to summarize)...'
-                    : 'Message LLMGuard or attach a document — PII is masked automatically...'
+                  isChatFull
+                    ? 'This chat is full. Start a new one.'
+                    : attachedFile
+                      ? 'Optional: ask a question about this document (or press Send to summarize)...'
+                      : 'Message LLMGuard or attach a document — PII is masked automatically...'
                 }
               />
 
               <button
                 className="send-btn"
                 type="submit"
-                disabled={sending || (!input.trim() && !attachedFile)}
+                disabled={sending || isChatFull || (!input.trim() && !attachedFile)}
               >
                 <Send size={16} />
               </button>
@@ -816,6 +1246,7 @@ export default function App() {
           </div>
         </div>
 
+        {/* ── Document Preview Modal ── */}
         {previewModal && (
           <div
             className="preview-modal-overlay"
@@ -838,6 +1269,75 @@ export default function App() {
               <pre className="preview-modal-body">
                 {renderHighlightedText(previewModal.text)}
               </pre>
+            </div>
+          </div>
+        )}
+
+        {/* ── Chat Limit Modal (Task 2) ── */}
+        {chatLimitModal.open && (
+          <div
+            className="limit-modal-overlay"
+            onClick={() => setChatLimitModal({ open: false, pendingAction: null })}
+          >
+            <div className="limit-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="limit-modal-header">
+                <div>
+                  <h3>
+                    <AlertTriangle size={18} />
+                    You've reached the limit of {usage.limit} chats
+                  </h3>
+                  <p>Delete a chat to continue. Deleted chats can't be recovered.</p>
+                </div>
+                <button
+                  className="icon-btn"
+                  type="button"
+                  onClick={() => setChatLimitModal({ open: false, pendingAction: null })}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              <div className="limit-modal-chats">
+                {conversations.map((c) => {
+                  const isOldest = oldestConversation && oldestConversation.id === c.id;
+                  return (
+                    <div
+                      key={c.id}
+                      className={`modal-chat-row ${isOldest ? 'oldest' : ''}`}
+                    >
+                      <span className="modal-chat-title" title={c.title}>
+                        {c.title}
+                      </span>
+                      {isOldest && <span className="oldest-badge">Oldest</span>}
+                      <button
+                        type="button"
+                        className="modal-chat-delete-btn"
+                        title="Delete this chat"
+                        onClick={() => handleModalDeleteChat(c.id)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="limit-modal-actions">
+                <button
+                  type="button"
+                  className="btn-cancel"
+                  onClick={() => setChatLimitModal({ open: false, pendingAction: null })}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-delete-oldest"
+                  onClick={handleDeleteOldestAndContinue}
+                >
+                  Delete oldest and continue
+                </button>
+              </div>
             </div>
           </div>
         )}

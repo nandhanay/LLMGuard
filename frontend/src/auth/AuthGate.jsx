@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Shield, Lock, LogOut, ArrowRight, AlertCircle, RefreshCw } from 'lucide-react';
-import { useAuth } from './useAuth';
+import { Shield, Lock, AlertCircle, RefreshCw, ArrowRight } from 'lucide-react';
+import { useAuth, AuthContext } from './useAuth';
 import './auth.css';
 
 export default function AuthGate({ children }) {
@@ -72,42 +72,19 @@ export default function AuthGate({ children }) {
 
   // 3. Only when backend explicitly confirms auth is disabled (auth_enabled === false)
   if (authChecked && !authEnabled) {
-    return <>{children}</>;
+    return (
+      <AuthContext.Provider value={{ user, authEnabled: false, logout, refreshAuth }}>
+        {children}
+      </AuthContext.Provider>
+    );
   }
 
-  // 3. User is authenticated with auth enabled -> render children + fixed top-right user menu
+  // 4. User is authenticated with auth enabled -> render children with auth context
   if (authEnabled && user) {
-    const displayName = user.name || user.email.split('@')[0];
-    const initial = displayName.charAt(0).toUpperCase();
-
     return (
-      <>
+      <AuthContext.Provider value={{ user, authEnabled: true, logout, refreshAuth }}>
         {children}
-        <div className="auth-user-bar">
-          <div className="auth-user-pill" title={`Signed in as ${user.email}`}>
-            {user.picture ? (
-              <img
-                src={user.picture}
-                alt={displayName}
-                className="auth-avatar-img"
-                referrerPolicy="no-referrer"
-              />
-            ) : (
-              <div className="auth-avatar-fallback">{initial}</div>
-            )}
-            <span className="auth-user-email">{displayName}</span>
-          </div>
-          <button
-            type="button"
-            className="auth-logout-btn"
-            onClick={logout}
-            title="Sign out of LLMGuard"
-          >
-            <LogOut size={13} />
-            <span>Sign Out</span>
-          </button>
-        </div>
-      </>
+      </AuthContext.Provider>
     );
   }
 
