@@ -16,6 +16,7 @@ from gateway.auth.config import (
 )
 from gateway.auth.deps import require_user, verify_doc_owner, record_doc_owner, DEV_USER
 from gateway.auth.models import User
+from gateway.auth.oauth import check_google_reachability
 from gateway.auth.routes import router as auth_router
 from gateway.auth.store import user_store, doc_ownership_store
 
@@ -31,6 +32,7 @@ __all__ = [
     "is_google_configured",
     "get_frontend_url",
     "get_oauth_redirect_uri",
+    "check_google_reachability",
     "user_store",
     "doc_ownership_store",
 ]

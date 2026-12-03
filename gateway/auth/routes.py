@@ -9,9 +9,12 @@ session inspection (/auth/me), and dev-login fallback.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from typing import Optional
 
+import httpx
+from authlib.integrations.base_client.errors import MismatchingStateError, OAuthError
 from fastapi import APIRouter, Request, Response, HTTPException, status
 from fastapi.responses import RedirectResponse, JSONResponse
 
@@ -20,6 +23,7 @@ from gateway.auth.config import (
     is_dev_login_enabled,
     is_google_configured,
     is_email_domain_allowed,
+    get_google_client_secret,
     get_oauth_redirect_uri,
     get_frontend_url,
     LLMGUARD_STATE_COOKIE,
@@ -43,6 +47,58 @@ from gateway.auth.store import user_store
 logger = logging.getLogger("gateway.auth")
 
 router = APIRouter()
+
+_SENSITIVE_PARAM_RE = re.compile(
+    r"(?i)(code|state|client_secret|access_token|id_token|refresh_token|cookie)=([^\s&'\"\\,)]+)"
+)
+
+
+def _sanitize_oauth_log_text(text: str) -> str:
+    """Strip sensitive OAuth tokens, codes, states, and client secrets from log strings."""
+    cleaned = _SENSITIVE_PARAM_RE.sub(r"\1=[REDACTED]", text)
+    secret = get_google_client_secret()
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _classify_oauth_exception(exc: Exception) -> tuple[str, str]:
+    """Return (frontend_auth_error_code, one_line_reason) for an OAuth callback error."""
+    if isinstance(exc, MismatchingStateError) or getattr(exc, "error", "") == "mismatching_state":
+        return "expired", "state mismatch (missing or expired oauth_state cookie)"
+
+    if isinstance(
+        exc,
+        (httpx.TimeoutException, httpx.ConnectError, httpx.RequestError, TimeoutError, OSError),
+    ):
+        return "network", f"network timeout/connection error reaching Google ({type(exc).__name__})"
+
+    oauth_err = (getattr(exc, "error", "") or "").lower()
+    desc = (getattr(exc, "description", "") or str(exc) or "").lower()
+    combined = f"{oauth_err} {desc}"
+
+    if "invalid_grant" in combined:
+        return "expired", "invalid_grant (authorization code reused or expired)"
+    if "invalid_client" in combined:
+        return "config", "invalid_client (wrong Google client ID or secret)"
+    if "redirect_uri_mismatch" in combined:
+        return "config", "redirect_uri_mismatch (callback URI mismatch)"
+    if "access_denied" in combined:
+        return "denied", "access_denied (user cancelled Google sign-in)"
+    if "mismatching_state" in combined or "state" in oauth_err:
+        return "expired", "state mismatch (missing or expired oauth_state cookie)"
+    if "timeout" in combined or "connect" in combined:
+        return "network", f"network error reaching Google ({type(exc).__name__})"
+
+    return "failed", f"token exchange error ({type(exc).__name__})"
+
+
+def _auth_error_redirect(error_code: str) -> RedirectResponse:
+    """Redirect browser to FRONTEND_URL with a short auth_error code."""
+    url = f"{get_frontend_url()}/?auth_error={error_code}"
+    resp = RedirectResponse(url=url, status_code=status.HTTP_302_FOUND)
+    delete_state_cookie(resp)
+    return resp
 
 
 # ── GET /auth/me ───────────────────────────────────────────────
@@ -141,6 +197,12 @@ async def callback(request: Request):
     stored_state = request.cookies.get(LLMGUARD_STATE_COOKIE)
 
     if not verify_oauth_state(received_state, stored_state):
+        state_reason = (
+            "missing state cookie"
+            if not stored_state
+            else "state mismatch between query and cookie"
+        )
+        logger.warning("OAuth callback CSRF state check failed: %s", state_reason)
         log_auth_audit_event(
             request=request,
             event_type="auth_denied",
@@ -156,33 +218,43 @@ async def callback(request: Request):
     try:
         token = await oauth.google.authorize_access_token(request)
     except Exception as e:
-        logger.error("OAuth token exchange failed: %s", e)
+        error_code, reason = _classify_oauth_exception(e)
+        safe_repr = _sanitize_oauth_log_text(repr(e))
+        logger.exception(
+            "OAuth token exchange failed [%s]: %s | %s",
+            type(e).__name__,
+            reason,
+            safe_repr,
+        )
         log_auth_audit_event(
             request=request,
             event_type="auth_denied",
-            data={"reason": "token_exchange_failed"},
+            data={"reason": "token_exchange_failed", "cause": error_code},
         )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to authenticate with Google: {str(e)}",
-        )
+        return _auth_error_redirect(error_code)
 
     # Extract user profile information
     userinfo = token.get("userinfo")
     if not userinfo and "id_token" in token:
         try:
             userinfo = await oauth.google.parse_id_token(request, token)
-        except Exception:
-            userinfo = {}
+        except Exception as e:
+            error_code, reason = _classify_oauth_exception(e)
+            safe_repr = _sanitize_oauth_log_text(repr(e))
+            logger.exception(
+                "OAuth ID token parsing failed [%s]: %s | %s",
+                type(e).__name__,
+                reason,
+                safe_repr,
+            )
+            return _auth_error_redirect(error_code)
     if not userinfo:
         userinfo = token
 
     email = userinfo.get("email")
     if not email:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Google account did not return a valid email address.",
-        )
+        logger.error("OAuth callback completed without a valid email claim in userinfo.")
+        return _auth_error_redirect("failed")
 
     # 3. Domain Allowlist Enforcement
     if not is_email_domain_allowed(email):

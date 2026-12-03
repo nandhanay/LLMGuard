@@ -71,6 +71,7 @@ from gateway.auth import (
     get_frontend_url,
     get_oauth_redirect_uri,
     get_auth_secret_key,
+    check_google_reachability,
 )
 from gateway.chats import (
     chats_router,
@@ -434,6 +435,8 @@ async def lifespan(app: FastAPI):
         logger.error(
             "Authentication is ENABLED but neither Google OAuth credentials (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET) nor LLMGUARD_DEV_LOGIN are configured!"
         )
+    elif auth_on and google_ok:
+        await check_google_reachability()
 
     logger.info("Privacy Gateway started.")
 

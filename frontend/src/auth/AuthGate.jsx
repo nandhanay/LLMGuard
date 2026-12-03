@@ -1,7 +1,23 @@
 import { useState } from 'react';
-import { Shield, Lock, AlertCircle, RefreshCw, ArrowRight } from 'lucide-react';
+import { AlertCircle, ChevronDown, RefreshCw } from 'lucide-react';
+import Logo from '../components/Logo';
 import { useAuth, AuthContext } from './useAuth';
 import './auth.css';
+
+const AUTH_ERROR_MESSAGES = {
+  network: 'Could not reach Google to finish sign-in. Check your connection.',
+  expired: 'Your sign-in session expired before completion.',
+  config: 'Google sign-in is misconfigured on the gateway.',
+  denied: 'Google sign-in was cancelled.',
+  failed: 'Sign-in with Google could not be completed.',
+};
+
+function readInitialCallbackError() {
+  if (typeof window === 'undefined') return '';
+  const code = new URLSearchParams(window.location.search).get('auth_error');
+  if (!code) return '';
+  return AUTH_ERROR_MESSAGES[code] || AUTH_ERROR_MESSAGES.failed;
+}
 
 export default function AuthGate({ children }) {
   const {
@@ -22,13 +38,18 @@ export default function AuthGate({ children }) {
   const [devName, setDevName] = useState('');
   const [devSubmitting, setDevSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
+  const [callbackError, setCallbackError] = useState(readInitialCallbackError);
 
   // 1. Initial loading state before first /auth/me check completes
   if (loading && !authChecked) {
     return (
-      <div className="auth-loading-spinner">
-        <div className="auth-spinner" />
-        <span>Checking privacy gateway session...</span>
+      <div className="auth-loading-spinner" role="status" aria-live="polite">
+        <div className="auth-dots" aria-hidden="true">
+          <span className="auth-dot" />
+          <span className="auth-dot" />
+          <span className="auth-dot" />
+        </div>
+        <span>Checking session...</span>
       </div>
     );
   }
@@ -39,32 +60,20 @@ export default function AuthGate({ children }) {
       <div className="auth-screen-container">
         <div className="auth-card">
           <div className="auth-header">
-            <div
-              className="auth-logo-icon"
-              style={{
-                borderColor: 'rgba(248, 113, 113, 0.4)',
-                color: '#f87171',
-                background: 'rgba(248, 113, 113, 0.1)',
-              }}
-            >
-              <AlertCircle size={24} />
+            <div className="auth-fatal-header">
+              <AlertCircle size={18} aria-hidden="true" />
+              <h1>Authentication Unavailable</h1>
             </div>
-            <h1>Authentication Unavailable</h1>
             <p>{error || 'Unable to connect to the authentication service.'}</p>
           </div>
           <button
             type="button"
-            className="auth-dev-btn"
-            style={{ width: '100%', marginTop: '16px' }}
+            className="auth-dev-btn auth-retry-btn"
             onClick={refreshAuth}
           >
-            <RefreshCw size={14} />
+            <RefreshCw size={14} aria-hidden="true" />
             <span>Retry Connection</span>
           </button>
-          <div className="auth-footer">
-            <Lock size={12} />
-            <span>LLMGuard Privacy Gateway &bull; Fail-Closed Mode</span>
-          </div>
         </div>
       </div>
     );
@@ -106,15 +115,22 @@ export default function AuthGate({ children }) {
     }
   };
 
+  const handleTryAgain = () => {
+    setCallbackError('');
+    setFormError('');
+    if (typeof window !== 'undefined' && window.location.search.includes('auth_error')) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+    loginWithGoogle();
+  };
+
   return (
     <div className="auth-screen-container">
       <div className="auth-card">
-        <div className="auth-header">
-          <div className="auth-logo-icon">
-            <Shield size={24} />
-          </div>
-          <h1>LLMGuard</h1>
-          <p>Sign in to access your policy-aware privacy gateway &amp; document analysis</p>
+        <div className="auth-header auth-header--login">
+          <Logo size={72} className="auth-logo" />
+          <h1 className="auth-wordmark">LLMGuard</h1>
+          <p>Local PII masking gateway for private LLM chats and documents.</p>
         </div>
 
         {/* Continue with Google button */}
@@ -123,7 +139,7 @@ export default function AuthGate({ children }) {
           className="auth-google-btn"
           onClick={loginWithGoogle}
         >
-          <svg className="auth-google-icon" viewBox="0 0 24 24">
+          <svg className="auth-google-icon" viewBox="0 0 24 24" aria-hidden="true">
             <path
               fill="#4285F4"
               d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
@@ -144,12 +160,13 @@ export default function AuthGate({ children }) {
           <span>Continue with Google</span>
         </button>
 
-        {/* Optional Dev Login for demos without Google credentials */}
+        {/* Optional Dev Login collapsed disclosure */}
         {devLoginEnabled && (
-          <>
-            <div className="auth-divider">
-              <span>or demo dev login</span>
-            </div>
+          <details className="auth-dev-disclosure">
+            <summary className="auth-dev-summary">
+              <span>Developer login</span>
+              <ChevronDown size={14} className="auth-dev-chevron" aria-hidden="true" />
+            </summary>
 
             <form onSubmit={handleDevSubmit} className="auth-dev-section">
               <div className="auth-input-group">
@@ -184,24 +201,29 @@ export default function AuthGate({ children }) {
                 className="auth-dev-btn"
                 disabled={devSubmitting}
               >
-                <span>{devSubmitting ? 'Signing in...' : 'Sign In with Dev Email'}</span>
-                <ArrowRight size={14} />
+                <span>{devSubmitting ? 'Signing in...' : 'Sign in with Dev Email'}</span>
               </button>
             </form>
-          </>
+          </details>
         )}
 
-        {(formError || error) && (
-          <div className="auth-error">
-            <AlertCircle size={15} />
-            <span>{formError || error}</span>
+        {(callbackError || formError || error) && (
+          <div className="auth-error" role="alert">
+            <div className="auth-error-msg">
+              <AlertCircle size={15} aria-hidden="true" />
+              <span>{callbackError || formError || error}</span>
+            </div>
+            {callbackError && (
+              <button
+                type="button"
+                className="auth-try-again-btn"
+                onClick={handleTryAgain}
+              >
+                Try again
+              </button>
+            )}
           </div>
         )}
-
-        <div className="auth-footer">
-          <Lock size={12} />
-          <span>Zero-PII Gateway: Prompts sanitized before leaving boundary</span>
-        </div>
       </div>
     </div>
   );

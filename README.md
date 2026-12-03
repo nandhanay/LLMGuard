@@ -232,3 +232,15 @@ Run the test suite:
 ```bash
 python -m pytest
 ```
+
+---
+
+## Production Routing & SPA History Fallback
+
+The frontend uses client-side routing with `/` serving the landing page for signed-out visitors and `/app` hosting the authenticated workspace. Vite handles SPA history fallback in development (`appType: 'spa'`). When serving the built `frontend/dist/` bundle in production behind a static host or reverse proxy (such as Nginx or Caddy), configure unmatched non-API routes (including `/app`) to fall back to `index.html`:
+
+```nginx
+location / {
+  try_files $uri $uri/ /index.html;
+}
+```

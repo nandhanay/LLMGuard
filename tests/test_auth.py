@@ -405,3 +405,147 @@ class TestFlagParsingAndConfig:
         response = client.get("/auth/login")
         assert response.status_code == 503
         assert "Google OAuth is not configured" in response.json()["detail"]
+
+
+# ── 10. Callback Error Diagnostics, Timeout & Reachability ─────
+
+class TestOAuthCallbackErrorHandling:
+    """Verify OAuth token exchange timeouts, error classification, redirects, and secret-safe logs."""
+
+    @patch("gateway.auth.routes.get_oauth")
+    def test_callback_timeout_redirects_network_and_hides_secrets(
+        self, mock_get_oauth, client: TestClient, monkeypatch, caplog
+    ):
+        import logging
+
+        monkeypatch.setenv("LLMGUARD_AUTH_ENABLED", "1")
+        monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "super-secret-client-value")
+        client.cookies.set(LLMGUARD_STATE_COOKIE, "secret-state-xyz")
+
+        mock_oauth = MagicMock()
+        # Simulate httpx.ReadTimeout("") whose str(e) is empty, plus secret-like text in repr
+        mock_oauth.google.authorize_access_token = AsyncMock(
+            side_effect=httpx.ReadTimeout("")
+        )
+        mock_get_oauth.return_value = mock_oauth
+
+        with caplog.at_level(logging.ERROR, logger="gateway.auth"):
+            response = client.get(
+                "/auth/callback?state=secret-state-xyz&code=secret-auth-code-999",
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 302
+        assert response.headers["location"] == "http://localhost:5173/?auth_error=network"
+        assert "ReadTimeout" in caplog.text
+        assert "network timeout" in caplog.text.lower()
+        assert "super-secret-client-value" not in caplog.text
+        assert "secret-auth-code-999" not in caplog.text
+        assert "secret-state-xyz" not in caplog.text
+
+    @patch("gateway.auth.routes.get_oauth")
+    def test_callback_invalid_grant_redirects_expired(
+        self, mock_get_oauth, client: TestClient, monkeypatch, caplog
+    ):
+        import logging
+        from authlib.integrations.base_client.errors import OAuthError
+
+        monkeypatch.setenv("LLMGUARD_AUTH_ENABLED", "1")
+        client.cookies.set(LLMGUARD_STATE_COOKIE, "test-state")
+
+        mock_oauth = MagicMock()
+        mock_oauth.google.authorize_access_token = AsyncMock(
+            side_effect=OAuthError(error="invalid_grant", description="Bad Request")
+        )
+        mock_get_oauth.return_value = mock_oauth
+
+        with caplog.at_level(logging.ERROR, logger="gateway.auth"):
+            response = client.get(
+                "/auth/callback?state=test-state&code=reused-code",
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 302
+        assert response.headers["location"] == "http://localhost:5173/?auth_error=expired"
+        assert "invalid_grant" in caplog.text
+
+    @pytest.mark.parametrize(
+        "oauth_error_code,expected_param",
+        [
+            ("invalid_client", "config"),
+            ("redirect_uri_mismatch", "config"),
+        ],
+    )
+    @patch("gateway.auth.routes.get_oauth")
+    def test_callback_config_errors_redirect_config(
+        self, mock_get_oauth, oauth_error_code, expected_param, client: TestClient, monkeypatch
+    ):
+        from authlib.integrations.base_client.errors import OAuthError
+
+        monkeypatch.setenv("LLMGUARD_AUTH_ENABLED", "1")
+        client.cookies.set(LLMGUARD_STATE_COOKIE, "test-state")
+
+        mock_oauth = MagicMock()
+        mock_oauth.google.authorize_access_token = AsyncMock(
+            side_effect=OAuthError(error=oauth_error_code, description="OAuth error")
+        )
+        mock_get_oauth.return_value = mock_oauth
+
+        response = client.get(
+            "/auth/callback?state=test-state&code=abc",
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert response.headers["location"] == f"http://localhost:5173/?auth_error={expected_param}"
+
+    @patch("gateway.auth.routes.get_oauth")
+    def test_callback_authlib_mismatching_state_redirects_expired(
+        self, mock_get_oauth, client: TestClient, monkeypatch
+    ):
+        from authlib.integrations.base_client.errors import MismatchingStateError
+
+        monkeypatch.setenv("LLMGUARD_AUTH_ENABLED", "1")
+        client.cookies.set(LLMGUARD_STATE_COOKIE, "test-state")
+
+        mock_oauth = MagicMock()
+        mock_oauth.google.authorize_access_token = AsyncMock(
+            side_effect=MismatchingStateError()
+        )
+        mock_get_oauth.return_value = mock_oauth
+
+        response = client.get(
+            "/auth/callback?state=test-state&code=abc",
+            follow_redirects=False,
+        )
+        assert response.status_code == 302
+        assert response.headers["location"] == "http://localhost:5173/?auth_error=expired"
+
+    def test_oauth_http_timeout_configured_on_client(self, monkeypatch):
+        from gateway.auth.oauth import get_oauth
+
+        monkeypatch.setenv("OAUTH_HTTP_TIMEOUT", "45")
+        oauth = get_oauth()
+        assert oauth.google.client_kwargs["timeout"] == 45.0
+        session = oauth.google._get_session()
+        assert session.timeout.read == 45.0
+
+    @pytest.mark.asyncio
+    async def test_google_reachability_self_check_logs(self, caplog):
+        import logging
+        from gateway.auth.oauth import check_google_reachability
+
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        with patch("gateway.auth.oauth.httpx.AsyncClient.get", new=AsyncMock(return_value=ok_resp)):
+            with caplog.at_level(logging.INFO, logger="gateway.auth"):
+                assert await check_google_reachability() is True
+                assert "Google reachable: yes" in caplog.text
+
+        caplog.clear()
+        with patch(
+            "gateway.auth.oauth.httpx.AsyncClient.get",
+            new=AsyncMock(side_effect=httpx.ConnectTimeout("")),
+        ):
+            with caplog.at_level(logging.WARNING, logger="gateway.auth"):
+                assert await check_google_reachability() is False
+                assert "Google reachable: no" in caplog.text

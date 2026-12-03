@@ -67,6 +67,15 @@ def get_oauth_redirect_uri() -> str:
     return os.getenv("OAUTH_REDIRECT_URI", "http://localhost:8000/auth/callback").strip()
 
 
+def get_oauth_http_timeout() -> float:
+    """Return HTTP timeout in seconds for OAuth metadata, token, and JWKS calls (default: 30)."""
+    try:
+        val = float(os.getenv("OAUTH_HTTP_TIMEOUT", "30"))
+        return val if val > 0 else 30.0
+    except ValueError:
+        return 30.0
+
+
 def get_allowed_email_domains() -> list[str]:
     """
     Return allowed email domains list.

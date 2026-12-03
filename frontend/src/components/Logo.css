@@ -1,0 +1,63 @@
+.logo-root {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.logo-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-md);
+  line-height: 0;
+  flex-shrink: 0;
+}
+
+.logo-picture {
+  display: inline-flex;
+  line-height: 0;
+}
+
+.logo-img {
+  display: block;
+  object-fit: contain;
+}
+
+.logo-wordmark {
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+/* Dark theme: place logo inside a #F3F1EE rounded tile so dark navy strokes stay legible */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .logo-mark {
+    background-color: var(--logo-tile-bg);
+    border-radius: var(--radius-md);
+  }
+
+  :root:not([data-theme="light"]) .logo-mark--sm {
+    padding: var(--space-1);
+  }
+
+  :root:not([data-theme="light"]) .logo-mark--lg {
+    padding: var(--space-2);
+  }
+}
+
+:root[data-theme="dark"] .logo-mark {
+  background-color: var(--logo-tile-bg);
+  border-radius: var(--radius-md);
+}
+
+:root[data-theme="dark"] .logo-mark--sm {
+  padding: var(--space-1);
+}
+
+:root[data-theme="dark"] .logo-mark--lg {
+  padding: var(--space-2);
+}

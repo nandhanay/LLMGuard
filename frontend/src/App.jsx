@@ -1,45 +1,46 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
-  CheckCircle2,
+  ArrowRight,
+  ArrowUp,
   ChevronDown,
   ChevronUp,
-  Clock,
   Download,
   Edit2,
   Eye,
   FileText,
   LogOut,
   Menu,
-  MessageSquare,
+  MoreHorizontal,
+  PanelLeft,
   Paperclip,
   Plus,
   RefreshCw,
-  Send,
-  Shield,
   ShieldAlert,
-  ShieldCheck,
-  Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
+  askUploadedDocument,
+  ChatLimitError,
+  deleteConversation,
   deleteSession,
+  fetchConversation,
+  fetchConversations,
   fetchHealth,
   GatewayError,
-  ChatLimitError,
-  MessageLimitError,
   getDocumentPreview,
   getDownloadUrl,
+  MessageLimitError,
+  renameConversation,
   sendChat,
   uploadDocument,
-  fetchConversations,
-  fetchConversation,
-  renameConversation,
-  deleteConversation,
 } from './api';
 import { useAuthContext } from './auth/useAuth';
+import Logo from './components/Logo';
+import { getStoredTheme, setStoredTheme } from './styles/theme';
 import './App.css';
 
 const PRESET_PROMPTS = [
@@ -95,18 +96,72 @@ function renderHighlightedText(text) {
   });
 }
 
-function entityColor(type) {
-  const colors = {
-    PERSON: '#818cf8',
-    EMAIL_ADDRESS: '#34d399',
-    PHONE_NUMBER: '#fbbf24',
-    LOCATION: '#f472b6',
-    IN_PAN: '#fb923c',
-    IN_AADHAAR: '#f87171',
-    CREDIT_CARD: '#f87171',
-    URL: '#38bdf8',
-  };
-  return colors[type] || '#94a3b8';
+function renderInlineCode(text) {
+  const parts = text.split(/(`[^`\n]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
+      return <code key={idx}>{part.slice(1, -1)}</code>;
+    }
+    return part;
+  });
+}
+
+function renderTextBlocks(text, keyPrefix) {
+  const blocks = text.split(/\n{2,}/);
+  return blocks.map((block, bIdx) => {
+    const trimmed = block.trim();
+    if (!trimmed) return null;
+    const lines = trimmed.split('\n');
+    const isUnordered = lines.every((l) => /^\s*[-*]\s+/.test(l));
+    const isOrdered = lines.every((l) => /^\s*\d+\.\s+/.test(l));
+
+    if (isUnordered) {
+      return (
+        <ul key={`${keyPrefix}-ul-${bIdx}`}>
+          {lines.map((line, lIdx) => (
+            <li key={lIdx}>{renderInlineCode(line.replace(/^\s*[-*]\s+/, ''))}</li>
+          ))}
+        </ul>
+      );
+    }
+
+    if (isOrdered) {
+      return (
+        <ol key={`${keyPrefix}-ol-${bIdx}`}>
+          {lines.map((line, lIdx) => (
+            <li key={lIdx}>{renderInlineCode(line.replace(/^\s*\d+\.\s+/, ''))}</li>
+          ))}
+        </ol>
+      );
+    }
+
+    return (
+      <p key={`${keyPrefix}-p-${bIdx}`}>
+        {lines.map((line, lIdx) => (
+          <span key={lIdx}>
+            {renderInlineCode(line)}
+            {lIdx < lines.length - 1 && <br />}
+          </span>
+        ))}
+      </p>
+    );
+  });
+}
+
+function renderFormattedMessage(text) {
+  if (!text) return null;
+  const segments = text.split(/(```[\s\S]*?```)/g);
+  return segments.map((seg, idx) => {
+    if (seg.startsWith('```') && seg.endsWith('```') && seg.length >= 6) {
+      const inner = seg.slice(3, -3).replace(/^[a-zA-Z0-9_-]+\n/, '');
+      return (
+        <pre key={`code-${idx}`}>
+          <code>{inner}</code>
+        </pre>
+      );
+    }
+    return renderTextBlocks(seg, `seg-${idx}`);
+  });
 }
 
 function formatFileSize(bytes) {
@@ -139,10 +194,26 @@ function formatRelativeTime(dateString) {
   return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
+function getFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(
+    container.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )
+  );
+}
+
 export default function App() {
   const { user, logout } = useAuthContext();
 
+  const [activeTab, setActiveTab] = useState('chat');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [demoPromptsOpen, setDemoPromptsOpen] = useState(false);
+  const [footerMenuOpen, setFooterMenuOpen] = useState(false);
+  const [theme, setTheme] = useState(() => getStoredTheme());
+
   const [conversations, setConversations] = useState([]);
+  const [loadingConversations, setLoadingConversations] = useState(true);
   const [activeConversationId, setActiveConversationId] = useState(null);
   const [messages, setMessages] = useState([]);
   const [usage, setUsage] = useState({ count: 0, limit: 20 });
@@ -165,14 +236,120 @@ export default function App() {
   const [expandedTraces, setExpandedTraces] = useState({});
   const [previewModal, setPreviewModal] = useState(null);
 
+  // Dedicated Documents tab state
+  const [docUploading, setDocUploading] = useState(false);
+  const [docResult, setDocResult] = useState(null);
+  const [docError, setDocError] = useState('');
+  const [docDropActive, setDocDropActive] = useState(false);
+  const [docAskOpen, setDocAskOpen] = useState(false);
+  const [docQuestion, setDocQuestion] = useState('');
+  const [docAsking, setDocAsking] = useState(false);
+  const [docAnswer, setDocAnswer] = useState(null);
+
   const endRef = useRef(null);
   const fileInputRef = useRef(null);
+  const docFileInputRef = useRef(null);
+  const docAskInputRef = useRef(null);
   const textareaRef = useRef(null);
   const activeConversationIdRef = useRef(null);
+  const footerRef = useRef(null);
+  const mobileAvatarRef = useRef(null);
+  const previewModalRef = useRef(null);
+  const limitModalRef = useRef(null);
 
   useEffect(() => {
     activeConversationIdRef.current = activeConversationId;
   }, [activeConversationId]);
+
+  // Auto-grow composer textarea up to ~8 lines (192px)
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
+  }, [input]);
+
+  // Close footer / mobile dropdowns on outside click
+  useEffect(() => {
+    const handleOutsideClick = (e) => {
+      if (footerMenuOpen && footerRef.current && !footerRef.current.contains(e.target)) {
+        setFooterMenuOpen(false);
+      }
+      if (
+        mobileUserMenuOpen &&
+        mobileAvatarRef.current &&
+        !mobileAvatarRef.current.contains(e.target)
+      ) {
+        setMobileUserMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [footerMenuOpen, mobileUserMenuOpen]);
+
+  // Escape & focus trap for open dialogs / drawers
+  useEffect(() => {
+    const activeDialog = previewModal
+      ? previewModalRef.current
+      : chatLimitModal.open
+        ? limitModalRef.current
+        : null;
+
+    if (!activeDialog && !mobileMenuOpen && !footerMenuOpen && !mobileUserMenuOpen) {
+      return undefined;
+    }
+
+    const previousFocus = document.activeElement;
+    if (activeDialog) {
+      const focusables = getFocusableElements(activeDialog);
+      if (focusables.length > 0) {
+        focusables[0].focus();
+      }
+    }
+
+    const handleKey = (e) => {
+      if (e.key === 'Escape') {
+        if (previewModal) {
+          setPreviewModal(null);
+        } else if (chatLimitModal.open) {
+          setChatLimitModal({ open: false, pendingAction: null });
+        } else if (footerMenuOpen) {
+          setFooterMenuOpen(false);
+        } else if (mobileUserMenuOpen) {
+          setMobileUserMenuOpen(false);
+        } else if (mobileMenuOpen) {
+          setMobileMenuOpen(false);
+        }
+        return;
+      }
+
+      if (e.key === 'Tab' && activeDialog) {
+        const focusables = getFocusableElements(activeDialog);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('keydown', handleKey);
+      if (activeDialog && previousFocus && typeof previousFocus.focus === 'function') {
+        previousFocus.focus();
+      }
+    };
+  }, [previewModal, chatLimitModal.open, mobileMenuOpen, footerMenuOpen, mobileUserMenuOpen]);
+
+  const handleThemeChange = (nextTheme) => {
+    setTheme(setStoredTheme(nextTheme));
+  };
 
   const showToast = useCallback((text, type = 'info') => {
     setToast({ text, type });
@@ -191,6 +368,7 @@ export default function App() {
   }, []);
 
   const loadConversations = useCallback(async () => {
+    setLoadingConversations(true);
     try {
       const data = await fetchConversations();
       setConversations(data.conversations || []);
@@ -199,10 +377,12 @@ export default function App() {
       }
     } catch {
       // Ignore if auth is still bootstrapping
+    } finally {
+      setLoadingConversations(false);
     }
   }, []);
 
-  // Poll health and load conversations on mount
+  // Poll health on mount
   useEffect(() => {
     let active = true;
     const poll = async () => {
@@ -249,6 +429,7 @@ export default function App() {
   const handleNewChat = () => {
     activeConversationIdRef.current = null;
     setActiveConversationId(null);
+    setActiveTab('chat');
     setMessages([]);
     setInput('');
     setAttachedFile(null);
@@ -261,6 +442,8 @@ export default function App() {
   };
 
   const handleSelectConversation = async (convId) => {
+    setActiveTab('chat');
+    setMobileMenuOpen(false);
     if (convId === activeConversationIdRef.current) return;
     activeConversationIdRef.current = convId;
     setActiveConversationId(convId);
@@ -269,7 +452,6 @@ export default function App() {
     setIsChatFull(false);
     setConfirmDeleteId(null);
     setEditingId(null);
-    setMobileMenuOpen(false);
 
     try {
       const data = await fetchConversation(convId);
@@ -381,6 +563,8 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    setFooterMenuOpen(false);
+    setMobileUserMenuOpen(false);
     setConversations([]);
     setMessages([]);
     setActiveConversationId(null);
@@ -390,21 +574,30 @@ export default function App() {
     await logout();
   };
 
-  const validateAndAttachFile = useCallback(
+  const validateFile = useCallback(
     (file) => {
-      if (!file) return;
+      if (!file) return false;
       const ext = file.name.split('.').pop()?.toLowerCase();
       if (!['pdf', 'docx', 'doc', 'txt'].includes(ext)) {
         showToast(`Unsupported file type: .${ext}. Use PDF, DOCX, or TXT.`, 'error');
-        return;
+        return false;
       }
       if (file.size > 5 * 1024 * 1024) {
         showToast('File too large. Maximum size is 5 MB.', 'error');
-        return;
+        return false;
       }
-      setAttachedFile(file);
+      return true;
     },
     [showToast]
+  );
+
+  const validateAndAttachFile = useCallback(
+    (file) => {
+      if (validateFile(file)) {
+        setAttachedFile(file);
+      }
+    },
+    [validateFile]
   );
 
   const handleFileSelect = (e) => {
@@ -413,19 +606,73 @@ export default function App() {
     e.target.value = '';
   };
 
+  const handleUploadInDocsTab = useCallback(
+    async (file) => {
+      if (!validateFile(file)) return;
+      setDocUploading(true);
+      setDocError('');
+      setDocAnswer(null);
+      setDocAskOpen(false);
+      setDocQuestion('');
+      try {
+        const sessionId = activeConversationIdRef.current || crypto.randomUUID();
+        const data = await uploadDocument(sessionId, file, '', false);
+        setDocResult(data);
+      } catch (err) {
+        setDocError(err.message || 'Failed to process document.');
+      } finally {
+        setDocUploading(false);
+      }
+    },
+    [validateFile]
+  );
+
+  const handleDocTabFileSelect = (e) => {
+    const file = e.target.files?.[0];
+    if (file) void handleUploadInDocsTab(file);
+    e.target.value = '';
+  };
+
+  const handleAskDocument = async (e) => {
+    e.preventDefault();
+    const q = docQuestion.trim();
+    if (!q || !docResult?.doc_id || docAsking) return;
+    setDocAsking(true);
+    setDocError('');
+    try {
+      const res = await askUploadedDocument(docResult.doc_id, q);
+      setDocAnswer({
+        question: q,
+        answer: res.answer,
+        processingTimeMs: res.processing_time_ms,
+      });
+    } catch (err) {
+      setDocError(err.message || 'Failed to answer question about this document.');
+    } finally {
+      setDocAsking(false);
+    }
+  };
+
   const handleDrop = useCallback(
     (e) => {
       e.preventDefault();
       setDragOver(false);
       const file = e.dataTransfer?.files?.[0];
-      if (file) validateAndAttachFile(file);
+      if (!file) return;
+      if (activeTab === 'documents') {
+        void handleUploadInDocsTab(file);
+      } else {
+        validateAndAttachFile(file);
+      }
     },
-    [validateAndAttachFile]
+    [activeTab, handleUploadInDocsTab, validateAndAttachFile]
   );
 
   const handleDragOver = (e) => {
     e.preventDefault();
-    setDragOver(true);
+    if (activeTab === 'chat') {
+      setDragOver(true);
+    }
   };
 
   const handleDragLeave = (e) => {
@@ -534,7 +781,6 @@ export default function App() {
       }
     } catch (err) {
       if (err instanceof ChatLimitError || err?.code === 'CHAT_LIMIT_REACHED') {
-        // Remove locally appended user message and open limit modal
         setMessages((prev) => prev.filter((m) => m.id !== userMsgId));
         setInput(trimmed);
         setAttachedFile(fileToSend);
@@ -610,7 +856,24 @@ export default function App() {
   const userDisplayName = user?.name || user?.email?.split('@')[0] || 'Developer';
   const userInitial = userDisplayName.charAt(0).toUpperCase();
   const activeChat = conversations.find((c) => c.id === activeConversationId);
-  const activeTitle = activeChat ? activeChat.title : 'New Chat';
+  const activeTitle = activeTab === 'documents' ? 'Documents' : activeChat ? activeChat.title : 'New chat';
+  const usagePercent = Math.min(100, Math.round((usage.count / (usage.limit || 20)) * 100));
+
+  const renderThemeSelector = () => (
+    <div className="menu-theme-row" role="group" aria-label="Theme preference">
+      {['system', 'light', 'dark'].map((option) => (
+        <button
+          key={option}
+          type="button"
+          className={`menu-theme-btn ${theme === option ? 'active' : ''}`}
+          onClick={() => handleThemeChange(option)}
+          aria-pressed={theme === option}
+        >
+          {option.charAt(0).toUpperCase() + option.slice(1)}
+        </button>
+      ))}
+    </div>
+  );
 
   return (
     <div className="layout">
@@ -619,215 +882,274 @@ export default function App() {
         <div
           className="sidebar-backdrop"
           onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
         />
       )}
 
       {/* ── Sidebar ── */}
-      <aside className={`sidebar ${mobileMenuOpen ? 'mobile-open' : ''}`}>
-        <div className="brand">
-          <div className="brand-icon">
-            <Shield size={19} />
+      <aside
+        className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''} ${mobileMenuOpen ? 'mobile-open' : ''}`}
+        aria-label="Conversation history and tools"
+      >
+        <div className="sidebar-top">
+          <div className="sidebar-header-row">
+            <button
+              type="button"
+              className="sidebar-brand-btn"
+              onClick={handleNewChat}
+              title="New chat"
+              aria-label="LLMGuard — New chat"
+            >
+              <Logo size={32} showWordmark />
+            </button>
+            <button
+              type="button"
+              className="icon-btn desktop-sidebar-toggle"
+              onClick={() => setSidebarCollapsed(true)}
+              aria-label="Collapse sidebar"
+              title="Collapse sidebar"
+            >
+              <PanelLeft size={16} aria-hidden="true" />
+            </button>
           </div>
-          <div>
-            <h1>LLMGuard</h1>
-            <p>Privacy-Aware LLM Gateway</p>
-          </div>
+
+          <button
+            className="new-chat-btn"
+            type="button"
+            onClick={handleNewChat}
+          >
+            <Plus size={15} aria-hidden="true" />
+            <span>New chat</span>
+          </button>
         </div>
 
-        {/* 1) New chat button */}
-        <button
-          className="new-chat-btn"
-          type="button"
-          onClick={handleNewChat}
-        >
-          <Plus size={16} />
-          <span>New chat</span>
-        </button>
-
-        {/* Scrollable middle section: Recent chats, upload, presets, wipe */}
+        {/* Scrollable Middle Area */}
         <div className="sidebar-scrollable">
-          {/* 2) Conversation list */}
-        <div className="conversations-section">
-          <div className="section-header">
-            <span>Recent Chats</span>
-            {/* 3) Usage indicator */}
-            <span className="usage-indicator">
-              {usage.count} / {usage.limit} chats
-            </span>
+          <div className="sidebar-section">
+            <div className="sidebar-section-header">
+              <span className="sidebar-section-label">Chats</span>
+              <span className="usage-text">
+                {usage.count} / {usage.limit} chats
+              </span>
+            </div>
+
+            <div className="usage-bar-track" aria-hidden="true">
+              <div
+                className={`usage-bar-fill ${usage.count >= usage.limit ? 'at-limit' : ''}`}
+                style={{ width: `${usagePercent}%` }}
+              />
+            </div>
+
+            <div className="conversations-list">
+              {loadingConversations ? (
+                <div className="skeleton-list" aria-label="Loading conversations">
+                  <div className="skeleton-row" />
+                  <div className="skeleton-row" />
+                  <div className="skeleton-row" />
+                </div>
+              ) : conversations.length === 0 ? (
+                <div className="sidebar-empty-hint">No saved chats yet.</div>
+              ) : (
+                conversations.map((c) => {
+                  const isActive = c.id === activeConversationId;
+                  const isEditing = c.id === editingId;
+                  const isConfirming = c.id === confirmDeleteId;
+
+                  return (
+                    <div
+                      key={c.id}
+                      className={`conversation-item ${isActive ? 'active' : ''} ${isConfirming ? 'confirming' : ''}`}
+                      onClick={() => handleSelectConversation(c.id)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void handleSelectConversation(c.id);
+                        }
+                      }}
+                    >
+                      <div className="conversation-title-wrap">
+                        {isEditing ? (
+                          <input
+                            className="inline-rename-input"
+                            value={editingTitle}
+                            autoFocus
+                            aria-label="Rename conversation"
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => setEditingTitle(e.target.value)}
+                            onBlur={() => handleSaveRename(c.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleSaveRename(c.id);
+                              if (e.key === 'Escape') setEditingId(null);
+                            }}
+                          />
+                        ) : (
+                          <span
+                            className="conversation-title"
+                            onDoubleClick={(e) => handleStartRename(c, e)}
+                            title={c.title}
+                          >
+                            {c.title}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="conversation-meta-right" onClick={(e) => e.stopPropagation()}>
+                        <span className="conversation-time">
+                          {formatRelativeTime(c.updated_at || c.created_at)}
+                        </span>
+
+                        <div className="conversation-actions">
+                          {isConfirming ? (
+                            <div className="confirm-delete-inline">
+                              <span>Delete?</span>
+                              <button
+                                type="button"
+                                className="confirm-btn-yes"
+                                onClick={(e) => handleDeleteConversation(c.id, e)}
+                              >
+                                Yes
+                              </button>
+                              <button
+                                type="button"
+                                className="confirm-btn-no"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteId(null);
+                                }}
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="conv-action-btn"
+                                title="Rename chat"
+                                aria-label={`Rename ${c.title}`}
+                                onClick={(e) => handleStartRename(c, e)}
+                              >
+                                <Edit2 size={12} aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                className="conv-action-btn delete-hover"
+                                title="Delete chat"
+                                aria-label={`Delete ${c.title}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteId(c.id);
+                                }}
+                              >
+                                <Trash2 size={12} aria-hidden="true" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
 
-          <div className="conversations-scroll">
-            {conversations.length === 0 ? (
-              <div style={{ padding: '12px 6px', fontSize: '0.75rem', color: 'var(--muted)' }}>
-                No saved chats yet.
-              </div>
-            ) : (
-              conversations.map((c) => {
-                const isActive = c.id === activeConversationId;
-                const isEditing = c.id === editingId;
-                const isConfirming = c.id === confirmDeleteId;
+          {/* Collapsible Demo Prompts */}
+          <div className="sidebar-section">
+            <button
+              type="button"
+              className="sidebar-disclosure-btn"
+              aria-expanded={demoPromptsOpen}
+              onClick={() => setDemoPromptsOpen((prev) => !prev)}
+            >
+              <span className="sidebar-section-label">Demo prompts</span>
+              {demoPromptsOpen ? (
+                <ChevronUp size={14} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={14} aria-hidden="true" />
+              )}
+            </button>
 
-                return (
-                  <div
-                    key={c.id}
-                    className={`conversation-item ${isActive ? 'active' : ''}`}
-                    onClick={() => handleSelectConversation(c.id)}
-                  >
-                    <div className="conversation-info">
-                      {isEditing ? (
-                        <input
-                          className="inline-rename-input"
-                          value={editingTitle}
-                          autoFocus
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => setEditingTitle(e.target.value)}
-                          onBlur={() => handleSaveRename(c.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') handleSaveRename(c.id);
-                            if (e.key === 'Escape') setEditingId(null);
-                          }}
-                        />
-                      ) : (
-                        <span
-                          className="conversation-title"
-                          onDoubleClick={(e) => handleStartRename(c, e)}
-                          title={`${c.title} (Double-click to rename)`}
-                        >
-                          {c.title}
-                        </span>
-                      )}
-                      <span className="conversation-time">
-                        {formatRelativeTime(c.updated_at || c.created_at)}
+            {demoPromptsOpen && (
+              <>
+                <div className="presets-list">
+                  {PRESET_PROMPTS.map((preset) => (
+                    <button
+                      key={preset.title}
+                      type="button"
+                      className="preset-item-btn"
+                      onClick={() => {
+                        setActiveTab('chat');
+                        setInput(preset.text);
+                        setMobileMenuOpen(false);
+                        textareaRef.current?.focus();
+                      }}
+                    >
+                      <span className={`preset-item-title ${preset.danger ? 'danger' : ''}`}>
+                        {preset.title}
                       </span>
-                    </div>
+                      <span className="preset-item-desc">{preset.text}</span>
+                    </button>
+                  ))}
+                </div>
 
-                    <div className="conversation-actions" onClick={(e) => e.stopPropagation()}>
-                      {isConfirming ? (
-                        <div className="confirm-delete-inline">
-                          <span>Delete?</span>
-                          <button
-                            type="button"
-                            className="confirm-btn-yes"
-                            onClick={(e) => handleDeleteConversation(c.id, e)}
-                          >
-                            Yes
-                          </button>
-                          <button
-                            type="button"
-                            className="confirm-btn-no"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setConfirmDeleteId(null);
-                            }}
-                          >
-                            No
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className="conv-action-btn"
-                            title="Rename"
-                            onClick={(e) => handleStartRename(c, e)}
-                          >
-                            <Edit2 size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="conv-action-btn delete-hover"
-                            title="Delete"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setConfirmDeleteId(c.id);
-                            }}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
+                <button
+                  className="sidebar-secondary-action"
+                  type="button"
+                  onClick={handleWipeSession}
+                  disabled={wiping}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                  <span>{wiping ? 'Clearing vault...' : 'Clear session vault'}</span>
+                </button>
+              </>
             )}
           </div>
         </div>
 
-        {/* Document Upload */}
-        <div>
-          <div className="section-header">
-            <span>Document Upload</span>
-          </div>
-          <button
-            type="button"
-            className="upload-sidebar-btn"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <Upload size={15} />
-            <div>
-              <strong>Attach PDF, DOCX, or TXT</strong>
-              <span>Sanitize &amp; analyze in chat (≤ 5 MB)</span>
-            </div>
-          </button>
-        </div>
-
-        {/* 4) Demo Presets (below history list) */}
-        <div>
-          <div className="section-header">
-            <span>Demo Presets</span>
-          </div>
-          <div className="presets">
-            {PRESET_PROMPTS.map((preset) => (
+        {/* Pinned User Footer */}
+        <div className="sidebar-user-footer" ref={footerRef}>
+          {footerMenuOpen && (
+            <div className="sidebar-footer-popover" role="menu">
+              <div className="popover-section-label">Theme</div>
+              {renderThemeSelector()}
               <button
-                key={preset.title}
                 type="button"
-                className="preset-btn"
-                onClick={() => {
-                  setInput(preset.text);
-                  setMobileMenuOpen(false);
-                }}
+                className="menu-action-item danger"
+                role="menuitem"
+                onClick={handleLogout}
               >
-                <span className={`preset-title ${preset.danger ? 'danger' : ''}`}>
-                  {preset.title}
+                <span className="menu-action-label">
+                  <LogOut size={14} aria-hidden="true" />
+                  <span>Sign out</span>
                 </span>
-                <span className="preset-text">{preset.text}</span>
               </button>
-            ))}
-          </div>
-        </div>
-
-        <button
-          className="wipe-btn"
-          type="button"
-          onClick={handleWipeSession}
-          disabled={wiping}
-        >
-          <Trash2 size={14} />
-          {wiping ? 'Wiping...' : 'Wipe Session Vault'}
-        </button>
-        </div>
-
-        {/* 5) User Footer pinned to bottom */}
-        <div className="sidebar-user-footer">
-          <div className="sidebar-user-profile" title={user?.email ? `Signed in as ${user.email}` : ''}>
-            <div className="sidebar-user-avatar">
-              {user?.picture ? (
-                <img src={user.picture} alt={userDisplayName} referrerPolicy="no-referrer" />
-              ) : (
-                userInitial
-              )}
             </div>
-            <span className="sidebar-user-email">{user?.email || userDisplayName}</span>
-          </div>
+          )}
+
           <button
             type="button"
-            className="sidebar-signout-btn"
-            onClick={handleLogout}
-            title="Sign out of LLMGuard"
+            className="sidebar-user-trigger"
+            aria-expanded={footerMenuOpen}
+            aria-haspopup="menu"
+            aria-label="Account and theme menu"
+            onClick={() => setFooterMenuOpen((prev) => !prev)}
           >
-            <LogOut size={13} />
-            <span>Sign out</span>
+            <div className="sidebar-user-profile">
+              <div className="sidebar-user-avatar">
+                {user?.picture ? (
+                  <img src={user.picture} alt={userDisplayName} referrerPolicy="no-referrer" />
+                ) : (
+                  userInitial
+                )}
+              </div>
+              <span className="sidebar-user-email" title={user?.email || userDisplayName}>
+                {user?.email || userDisplayName}
+              </span>
+            </div>
+            <MoreHorizontal size={16} className="sidebar-user-chevron" aria-hidden="true" />
           </button>
         </div>
       </aside>
@@ -842,7 +1164,7 @@ export default function App() {
         {dragOver && (
           <div className="drag-overlay">
             <div className="drag-overlay-card">
-              <Upload size={40} />
+              <Upload size={28} aria-hidden="true" />
               <h3>Drop document to attach</h3>
               <p>PDF, DOCX, or TXT (max 5 MB, up to 20 pages)</p>
             </div>
@@ -850,54 +1172,100 @@ export default function App() {
         )}
 
         <header className="topbar">
-          <div className="topbar-left" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div className="topbar-left">
             <button
               className="icon-btn mobile-menu-btn"
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              title="Open menu"
+              aria-label="Open sidebar"
+              title="Open sidebar"
             >
-              <Menu size={16} />
+              <Menu size={18} aria-hidden="true" />
             </button>
-            <span className="session-pill">
-              <MessageSquare size={14} />
-              <span>Protected Chat</span>
-              <span className="session-divider">|</span>
-              <strong style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {activeTitle}
-              </strong>
-            </span>
+
+            {sidebarCollapsed && (
+              <>
+                <button
+                  className="icon-btn desktop-sidebar-toggle"
+                  type="button"
+                  onClick={() => setSidebarCollapsed(false)}
+                  aria-label="Expand sidebar"
+                  title="Expand sidebar"
+                >
+                  <PanelLeft size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="topbar-brand-btn desktop-sidebar-toggle"
+                  onClick={handleNewChat}
+                  aria-label="LLMGuard — New chat"
+                  title="New chat"
+                >
+                  <Logo size={28} />
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              className="topbar-brand-btn mobile-topbar-brand"
+              onClick={handleNewChat}
+              aria-label="LLMGuard — New chat"
+              title="New chat"
+            >
+              <Logo size={28} />
+            </button>
+
+            <h2 className="topbar-title">{activeTitle}</h2>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <div className="health-group">
-              <span className={`health-pill ${healthStatus}`}>
-                {healthStatus === 'ok' ? (
-                  <CheckCircle2 size={14} />
-                ) : (
-                  <AlertTriangle size={14} />
-                )}
-                {healthError
-                  ? 'Gateway Offline'
-                  : `${health?.status || '...'} | ${health?.ollama_model || ''}`}
+          <div className="topbar-right">
+            <div className="tab-switcher" role="tablist" aria-label="Workspace view">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'chat'}
+                className={`tab-btn ${activeTab === 'chat' ? 'active' : ''}`}
+                onClick={() => setActiveTab('chat')}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'documents'}
+                className={`tab-btn ${activeTab === 'documents' ? 'active' : ''}`}
+                onClick={() => setActiveTab('documents')}
+              >
+                Documents
+              </button>
+            </div>
+
+            <div className="health-indicator" title={healthError ? 'Gateway offline' : health?.ollama_model || 'Gateway status'}>
+              <span className={`health-dot ${healthStatus}`} aria-hidden="true" />
+              <span className="health-model">
+                {healthError ? 'Offline' : health?.ollama_model || '...'}
               </span>
               <button
                 className="icon-btn"
                 type="button"
                 onClick={refreshHealth}
+                aria-label="Refresh gateway health"
                 title="Refresh gateway health"
               >
-                <RefreshCw size={14} />
+                <RefreshCw size={13} aria-hidden="true" />
               </button>
             </div>
 
             {/* Mobile User Avatar & Dropdown (under 768px) */}
-            <div className="mobile-user-avatar-wrapper">
+            <div className="mobile-user-avatar-wrapper" ref={mobileAvatarRef}>
               <button
                 type="button"
                 className="mobile-user-avatar"
+                aria-expanded={mobileUserMenuOpen}
+                aria-haspopup="menu"
+                aria-label="Account menu"
                 onClick={() => setMobileUserMenuOpen((prev) => !prev)}
-                title={user?.email || 'User menu'}
               >
                 {user?.picture ? (
                   <img src={user.picture} alt={userDisplayName} referrerPolicy="no-referrer" />
@@ -906,18 +1274,19 @@ export default function App() {
                 )}
               </button>
               {mobileUserMenuOpen && (
-                <div className="mobile-user-dropdown">
+                <div className="mobile-user-dropdown" role="menu">
                   <div className="mobile-dropdown-email">{user?.email || userDisplayName}</div>
+                  {renderThemeSelector()}
                   <button
                     type="button"
-                    className="mobile-dropdown-signout"
-                    onClick={() => {
-                      setMobileUserMenuOpen(false);
-                      handleLogout();
-                    }}
+                    className="menu-action-item danger"
+                    role="menuitem"
+                    onClick={handleLogout}
                   >
-                    <LogOut size={13} />
-                    <span>Sign out</span>
+                    <span className="menu-action-label">
+                      <LogOut size={14} aria-hidden="true" />
+                      <span>Sign out</span>
+                    </span>
                   </button>
                 </div>
               )}
@@ -925,414 +1294,614 @@ export default function App() {
           </div>
         </header>
 
+        {activeTab === 'chat' ? (
+          <>
+            <div className="messages-scroll">
+              <div className="chat-lane" aria-live="polite" aria-relevant="additions">
+                {messages.length === 0 && (
+                  <div className="empty-state">
+                    <div className="empty-heading-block">
+                      <h2>How can I help?</h2>
+                      <p>
+                        Sensitive names, emails, IDs, and numbers are masked locally before
+                        reaching the model and restored only in your reply.
+                      </p>
+                    </div>
+
+                    <div className="starter-list">
+                      {PRESET_PROMPTS.slice(0, 3).map((p) => (
+                        <button
+                          key={p.title}
+                          type="button"
+                          className="starter-row"
+                          onClick={() => void sendMessageOrDocument(p.text)}
+                        >
+                          <div className="starter-row-text">
+                            <span className="starter-title">{p.title}</span>
+                            <span className="starter-desc">{p.text}</span>
+                          </div>
+                          <ArrowRight size={15} className="starter-arrow" aria-hidden="true" />
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="starter-row"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <div className="starter-row-text">
+                          <span className="starter-title">Upload and analyze a document</span>
+                          <span className="starter-desc">
+                            Attach a PDF, DOCX, or TXT to sanitize PII before querying the model
+                          </span>
+                        </div>
+                        <Upload size={15} className="starter-arrow" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {messages.map((m) => (
+                  <div key={m.id} className={`msg-row ${m.role}`}>
+                    <span className="msg-role-label">
+                      {m.role === 'user'
+                        ? 'You'
+                        : m.role === 'blocked'
+                          ? 'Policy Engine'
+                          : m.role === 'error'
+                            ? 'Error'
+                            : 'LLMGuard'}
+                    </span>
+
+                    {m.role === 'user' ? (
+                      <div className="user-content">
+                        {m.attachment && (
+                          <div className="user-file-chip">
+                            <FileText size={14} aria-hidden="true" />
+                            <span>{m.attachment.name}</span>
+                            <span className="file-size-muted">
+                              {formatFileSize(m.attachment.size)}
+                            </span>
+                          </div>
+                        )}
+                        {m.text && <div className="user-bubble">{m.text}</div>}
+                      </div>
+                    ) : m.role === 'blocked' ? (
+                      <div className="policy-notice" role="status">
+                        <ShieldAlert size={17} className="policy-notice-icon" aria-hidden="true" />
+                        <div>
+                          <div className="policy-notice-title">Blocked by Privacy Policy (403)</div>
+                          <div className="policy-notice-desc">{m.text}</div>
+                        </div>
+                      </div>
+                    ) : m.role === 'error' ? (
+                      <div className="inline-msg-error" role="alert">
+                        <AlertCircle size={16} aria-hidden="true" />
+                        <span>{m.text}</span>
+                      </div>
+                    ) : (
+                      <div className="assistant-body">{renderFormattedMessage(m.text)}</div>
+                    )}
+
+                    {m.role === 'assistant' && (
+                      <div className="assistant-footer">
+                        <div className="meta-row">
+                          <span className={`meta-stat ${m.piiDetected ? 'protected' : ''}`}>
+                            {m.piiDetected
+                              ? `${m.entitiesFound} entities protected`
+                              : 'No PII detected'}
+                          </span>
+
+                          {m.entityTypes && Object.keys(m.entityTypes).length > 0 && (
+                            <span className="meta-entity-summary">
+                              {Object.entries(m.entityTypes)
+                                .map(([type, count]) => `${type.replace(/_/g, ' ')} (${count})`)
+                                .join(', ')}
+                            </span>
+                          )}
+
+                          {m.docInfo && (
+                            <>
+                              <button
+                                type="button"
+                                className="meta-link-btn"
+                                onClick={() =>
+                                  void handleOpenPreview(
+                                    m.docInfo.docId,
+                                    m.docInfo.filename
+                                  )
+                                }
+                              >
+                                <Eye size={13} aria-hidden="true" />
+                                <span>Full preview</span>
+                              </button>
+                              <a
+                                className="meta-link-btn"
+                                href={m.docInfo.downloadUrl}
+                                download
+                              >
+                                <Download size={13} aria-hidden="true" />
+                                <span>Download</span>
+                              </a>
+                            </>
+                          )}
+
+                          {m.processingTimeMs !== null && (
+                            <span className="meta-stat">{m.processingTimeMs}ms</span>
+                          )}
+
+                          {(m.sanitizedPrompt || m.sanitizedDocument) && (
+                            <button
+                              type="button"
+                              className="trace-toggle"
+                              aria-expanded={Boolean(expandedTraces[m.id])}
+                              onClick={() => toggleTrace(m.id)}
+                            >
+                              <span>
+                                {expandedTraces[m.id]
+                                  ? 'Hide what the model saw'
+                                  : 'Show what the model saw'}
+                              </span>
+                              {expandedTraces[m.id] ? (
+                                <ChevronUp size={13} aria-hidden="true" />
+                              ) : (
+                                <ChevronDown size={13} aria-hidden="true" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+
+                        {expandedTraces[m.id] && (
+                          <div className="trace-stack">
+                            {m.sanitizedPrompt && (
+                              <div className="trace-box">
+                                <div className="trace-label">
+                                  <span>
+                                    Sanitized Prompt (sent to {health?.ollama_model || 'LLM'})
+                                  </span>
+                                </div>
+                                <div className="trace-content">
+                                  {renderHighlightedText(m.sanitizedPrompt)}
+                                </div>
+                              </div>
+                            )}
+
+                            {m.sanitizedDocument && (
+                              <div className="trace-box">
+                                <div className="trace-label">
+                                  <span>
+                                    Sanitized Document — {m.docInfo?.filename} (
+                                    {m.docInfo?.docEntities} entities masked)
+                                  </span>
+                                </div>
+                                <div className="trace-content trace-doc-scroll">
+                                  {renderHighlightedText(m.sanitizedDocument)}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+
+                {sending && (
+                  <div className="msg-row assistant" role="status" aria-label="Model is responding">
+                    <span className="msg-role-label">LLMGuard</span>
+                    <div className="typing-indicator" aria-hidden="true">
+                      <span className="typing-dot" />
+                      <span className="typing-dot" />
+                      <span className="typing-dot" />
+                    </div>
+                  </div>
+                )}
+
+                <div ref={endRef} />
+              </div>
+            </div>
+
+            {/* ── Composer ── */}
+            <div className="composer-wrap">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,.docx,.doc,.txt"
+                onChange={handleFileSelect}
+                style={{ display: 'none' }}
+              />
+
+              <div className="composer-inner">
+                {isChatFull && (
+                  <div className="chat-full-banner" role="status">
+                    <div className="chat-full-banner-text">
+                      <AlertTriangle size={15} aria-hidden="true" />
+                      <span>This chat is full. Start a new one.</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={handleNewChat}
+                    >
+                      <Plus size={13} aria-hidden="true" />
+                      <span>New chat</span>
+                    </button>
+                  </div>
+                )}
+
+                <form className="composer-card" onSubmit={handleSend}>
+                  {attachedFile && (
+                    <div className="composer-attachment">
+                      <div className="attached-chip">
+                        <FileText size={14} aria-hidden="true" />
+                        <span className="attached-name">{attachedFile.name}</span>
+                        <span className="attached-size">
+                          {formatFileSize(attachedFile.size)}
+                        </span>
+                        <button
+                          type="button"
+                          className="remove-file-btn"
+                          title="Remove attachment"
+                          aria-label="Remove attachment"
+                          onClick={() => setAttachedFile(null)}
+                        >
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="composer-row">
+                    <button
+                      type="button"
+                      className={`attach-btn ${attachedFile ? 'has-file' : ''}`}
+                      title="Attach PDF, DOCX, or TXT"
+                      aria-label="Attach document"
+                      disabled={isChatFull}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <Paperclip size={17} aria-hidden="true" />
+                    </button>
+
+                    <textarea
+                      ref={textareaRef}
+                      className="composer-textarea"
+                      rows={1}
+                      value={input}
+                      disabled={isChatFull}
+                      aria-label="Message input"
+                      onChange={(e) => setInput(e.target.value)}
+                      onKeyDown={handleKeyDown}
+                      placeholder={
+                        isChatFull
+                          ? 'This chat is full. Start a new one.'
+                          : attachedFile
+                            ? 'Ask a question about this document, or press Send to summarize...'
+                            : 'Message LLMGuard...'
+                      }
+                    />
+
+                    <button
+                      className="send-btn"
+                      type="submit"
+                      aria-label="Send message"
+                      disabled={sending || isChatFull || (!input.trim() && !attachedFile)}
+                    >
+                      <ArrowUp size={17} aria-hidden="true" />
+                    </button>
+                  </div>
+                </form>
+
+                <div className="composer-hint">
+                  Sensitive data is masked before it reaches the model.
+                </div>
+              </div>
+            </div>
+          </>
+        ) : (
+          /* ── Documents Tab ── */
+          <div className="docs-scroll" role="tabpanel" aria-label="Documents">
+            <input
+              ref={docFileInputRef}
+              type="file"
+              accept=".pdf,.docx,.doc,.txt"
+              onChange={handleDocTabFileSelect}
+              style={{ display: 'none' }}
+            />
+
+            <div className="docs-lane">
+              <div
+                className={`docs-dropzone ${docDropActive ? 'active' : ''}`}
+                role="button"
+                tabIndex={0}
+                onClick={() => docFileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    docFileInputRef.current?.click();
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDocDropActive(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDocDropActive(false);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDocDropActive(false);
+                  const file = e.dataTransfer?.files?.[0];
+                  if (file) void handleUploadInDocsTab(file);
+                }}
+              >
+                <Upload size={22} className="docs-dropzone-icon" aria-hidden="true" />
+                <p className="docs-dropzone-title">
+                  {docUploading
+                    ? 'Sanitizing document...'
+                    : 'Drop a PDF, DOCX or TXT (max 5 MB, 20 pages)'}
+                </p>
+                <p className="docs-dropzone-sub">
+                  PII is detected and masked locally before preview, download, or model queries.
+                </p>
+                <span className="btn-secondary">Browse files</span>
+              </div>
+
+              {docError && (
+                <div className="inline-msg-error" role="alert">
+                  <AlertCircle size={16} aria-hidden="true" />
+                  <span>{docError}</span>
+                </div>
+              )}
+
+              {docResult && (
+                <>
+                  <div className="docs-header-row">
+                    <div className="docs-file-meta">
+                      <span className="docs-filename">
+                        <FileText size={16} aria-hidden="true" />
+                        <span>{docResult.filename}</span>
+                      </span>
+                      <span className="docs-stats-line">
+                        <strong>{docResult.entities_found} entities protected</strong>
+                        {' · '}
+                        {docResult.page_count} page{docResult.page_count === 1 ? '' : 's'}
+                        {' · '}
+                        {docResult.chunks_count} chunk{docResult.chunks_count === 1 ? '' : 's'}
+                        {' · '}
+                        {docResult.processing_time_ms}ms
+                      </span>
+                    </div>
+                  </div>
+
+                  {docResult.entity_counts && Object.keys(docResult.entity_counts).length > 0 && (
+                    <div>
+                      <h3 className="docs-section-title">Protected Entity Breakdown</h3>
+                      <table className="docs-entity-table">
+                        <thead>
+                          <tr>
+                            <th>Entity Type</th>
+                            <th style={{ textAlign: 'right' }}>Count</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {Object.entries(docResult.entity_counts).map(([type, count]) => (
+                            <tr key={type}>
+                              <td>{type.replace(/_/g, ' ')}</td>
+                              <td className="count-cell">{count}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <div>
+                    <h3 className="docs-section-title">Sanitized Preview</h3>
+                    <div className="docs-preview-block">
+                      {renderHighlightedText(docResult.sanitized_text || docResult.sanitized_preview)}
+                    </div>
+                  </div>
+
+                  <div className="docs-actions-row">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => {
+                        setDocAskOpen(true);
+                        setTimeout(() => docAskInputRef.current?.focus(), 0);
+                      }}
+                    >
+                      Ask about this document
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() =>
+                        void handleOpenPreview(docResult.doc_id, docResult.filename)
+                      }
+                    >
+                      <Eye size={14} aria-hidden="true" />
+                      <span>Full preview</span>
+                    </button>
+                    <a
+                      className="btn-ghost"
+                      href={getDownloadUrl(docResult.doc_id)}
+                      download
+                    >
+                      <Download size={14} aria-hidden="true" />
+                      <span>Download sanitized</span>
+                    </a>
+                  </div>
+
+                  {docAskOpen && (
+                    <form className="docs-ask-form" onSubmit={handleAskDocument}>
+                      <input
+                        ref={docAskInputRef}
+                        type="text"
+                        className="docs-ask-input"
+                        placeholder="Ask a question about the sanitized document..."
+                        aria-label="Question about this document"
+                        value={docQuestion}
+                        onChange={(e) => setDocQuestion(e.target.value)}
+                        disabled={docAsking}
+                      />
+                      <button
+                        type="submit"
+                        className="btn-primary"
+                        disabled={docAsking || !docQuestion.trim()}
+                      >
+                        {docAsking ? 'Asking...' : 'Ask AI'}
+                      </button>
+                    </form>
+                  )}
+
+                  {docAnswer && (
+                    <div className="docs-answer-block" aria-live="polite">
+                      <span className="msg-role-label">
+                        LLMGuard ({docAnswer.processingTimeMs}ms)
+                      </span>
+                      <div className="assistant-body">
+                        {renderFormattedMessage(docAnswer.answer)}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ── Toast Notification (Bottom-Center) ── */}
         {toast.text && (
-          <div className={`toast toast-${toast.type}`}>
+          <div className={`toast toast-${toast.type}`} role="status" aria-live="polite">
             <span>{toast.text}</span>
             <button
               className="icon-btn"
               type="button"
+              aria-label="Dismiss notification"
               onClick={() => setToast({ text: '', type: '' })}
             >
-              <X size={12} />
+              <X size={13} aria-hidden="true" />
             </button>
           </div>
         )}
 
-        <div className="messages">
-          <div className="chat-lane">
-            {messages.length === 0 && (
-              <div className="empty-state">
-                <div className="empty-badge">
-                  <Sparkles size={20} />
-                </div>
-                <h2>How can I help you securely?</h2>
-                <p>
-                  Send a message or attach a PDF, DOCX, or TXT file (drag &amp; drop or
-                  click <Paperclip size={13} style={{ verticalAlign: 'middle' }} />).
-                  Sensitive info is masked locally before reaching the LLM and restored
-                  only in your reply.
-                </p>
-                <div className="starter-grid">
-                  {PRESET_PROMPTS.slice(0, 3).map((p) => (
-                    <button
-                      key={p.title}
-                      type="button"
-                      className="starter-card"
-                      onClick={() => void sendMessageOrDocument(p.text)}
-                    >
-                      <span className="starter-title">{p.title}</span>
-                      <span className="starter-desc">{p.text}</span>
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="starter-card upload-starter"
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <span className="starter-title">Upload &amp; Analyze a Document</span>
-                    <span className="starter-desc">
-                      Attach a PDF, DOCX, or TXT with an optional question — masks all
-                      PII before sending to the LLM.
-                    </span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {messages.map((m) => (
-              <div key={m.id} className={`msg-row ${m.role}`}>
-                <div className="msg-header">
-                  <div className={`avatar avatar-${m.role}`}>
-                    {m.role === 'user' ? 'You' : m.role === 'blocked' ? '!' : 'LG'}
-                  </div>
-                  <span className="msg-role">
-                    {m.role === 'user'
-                      ? 'You'
-                      : m.role === 'blocked'
-                        ? 'Policy Engine'
-                        : m.role === 'error'
-                          ? 'Gateway Error'
-                          : 'LLMGuard'}
-                  </span>
-                </div>
-
-                {m.role === 'user' ? (
-                  <div className="user-content">
-                    {m.attachment && (
-                      <div className="user-file-pill">
-                        <FileText size={15} />
-                        <span>{m.attachment.name}</span>
-                        <span className="file-size">
-                          {formatFileSize(m.attachment.size)}
-                        </span>
-                      </div>
-                    )}
-                    {m.text && <div className="bubble">{m.text}</div>}
-                  </div>
-                ) : (
-                  <div className="bubble">{m.text}</div>
-                )}
-
-                {m.role === 'assistant' && (
-                  <div className="assistant-footer">
-                    <div className="meta-row">
-                      <span
-                        className={`meta-badge ${m.piiDetected ? 'protected' : ''}`}
-                      >
-                        <ShieldCheck size={12} />
-                        {m.piiDetected
-                          ? `${m.entitiesFound} entities protected`
-                          : 'No PII detected'}
-                      </span>
-
-                      {m.entityTypes &&
-                        Object.entries(m.entityTypes).map(([type, count]) => (
-                          <span
-                            key={type}
-                            className="meta-badge entity-badge"
-                            style={{
-                              borderColor: entityColor(type) + '55',
-                              color: entityColor(type),
-                            }}
-                          >
-                            {type.replace(/_/g, ' ')} ×{count}
-                          </span>
-                        ))}
-
-                      {m.docInfo && (
-                        <>
-                          <button
-                            type="button"
-                            className="meta-action-btn"
-                            onClick={() =>
-                              void handleOpenPreview(
-                                m.docInfo.docId,
-                                m.docInfo.filename
-                              )
-                            }
-                          >
-                            <Eye size={12} />
-                            Preview Sanitized
-                          </button>
-                          <a
-                            className="meta-action-btn"
-                            href={m.docInfo.downloadUrl}
-                            download
-                          >
-                            <Download size={12} />
-                            Download
-                          </a>
-                        </>
-                      )}
-
-                      {m.processingTimeMs !== null && (
-                        <span className="meta-badge">
-                          <Clock size={12} />
-                          {m.processingTimeMs}ms
-                        </span>
-                      )}
-
-                      {(m.sanitizedPrompt || m.sanitizedDocument) && (
-                        <button
-                          type="button"
-                          className="trace-toggle"
-                          onClick={() => toggleTrace(m.id)}
-                        >
-                          {expandedTraces[m.id] ? (
-                            <>
-                              Hide what the LLM saw <ChevronUp size={12} />
-                            </>
-                          ) : (
-                            <>
-                              What the LLM saw <ChevronDown size={12} />
-                            </>
-                          )}
-                        </button>
-                      )}
-                    </div>
-
-                    {expandedTraces[m.id] && (
-                      <div className="trace-stack">
-                        {m.sanitizedPrompt && (
-                          <div className="trace-box">
-                            <div className="trace-label">
-                              <MessageSquare size={11} />
-                              <span>
-                                From Your Chat Message (sent to{' '}
-                                {health?.ollama_model || 'LLM'})
-                              </span>
-                            </div>
-                            <div className="trace-content">
-                              {renderHighlightedText(m.sanitizedPrompt)}
-                            </div>
-                          </div>
-                        )}
-
-                        {m.sanitizedDocument && (
-                          <div className="trace-box">
-                            <div className="trace-label">
-                              <FileText size={11} />
-                              <span>
-                                From Uploaded Document — {m.docInfo?.filename} (
-                                {m.docInfo?.docEntities} entities masked)
-                              </span>
-                            </div>
-                            <div className="trace-content trace-doc-scroll">
-                              {renderHighlightedText(m.sanitizedDocument)}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {m.role === 'blocked' && (
-                  <div className="meta-row">
-                    <span className="meta-badge blocked">
-                      <ShieldAlert size={12} />
-                      Blocked by Privacy Policy (403)
-                    </span>
-                  </div>
-                )}
-              </div>
-            ))}
-
-            {sending && (
-              <div className="msg-row assistant">
-                <div className="msg-header">
-                  <div className="avatar avatar-assistant">LG</div>
-                  <span className="msg-role">LLMGuard</span>
-                </div>
-                <div className="bubble typing-indicator">
-                  <span className="dot" />
-                  <span className="dot" />
-                  <span className="dot" />
-                </div>
-              </div>
-            )}
-
-            <div ref={endRef} />
-          </div>
-        </div>
-
-        {/* ── Composer with Chat Full Banner ── */}
-        <div className="composer-wrap">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".pdf,.docx,.doc,.txt"
-            onChange={handleFileSelect}
-            style={{ display: 'none' }}
-          />
-
-          {isChatFull && (
-            <div className="chat-full-banner">
-              <div className="chat-full-banner-text">
-                <AlertTriangle size={16} />
-                <strong>This chat is full. Start a new one.</strong>
-              </div>
-              <button
-                type="button"
-                className="chat-full-new-btn"
-                onClick={handleNewChat}
-              >
-                <Plus size={13} />
-                <span>New chat</span>
-              </button>
-            </div>
-          )}
-
-          <form className="composer-card" onSubmit={handleSend}>
-            {attachedFile && (
-              <div className="composer-attachment">
-                <div className="attached-chip">
-                  <FileText size={15} />
-                  <span className="attached-name">{attachedFile.name}</span>
-                  <span className="attached-size">
-                    {formatFileSize(attachedFile.size)}
-                  </span>
-                  <button
-                    type="button"
-                    className="remove-file-btn"
-                    title="Remove attachment"
-                    onClick={() => setAttachedFile(null)}
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div className="composer-row">
-              <button
-                type="button"
-                className={`attach-btn ${attachedFile ? 'has-file' : ''}`}
-                title="Attach PDF, DOCX, or TXT"
-                disabled={isChatFull}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <Paperclip size={18} />
-              </button>
-
-              <textarea
-                ref={textareaRef}
-                rows={1}
-                value={input}
-                disabled={isChatFull}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder={
-                  isChatFull
-                    ? 'This chat is full. Start a new one.'
-                    : attachedFile
-                      ? 'Optional: ask a question about this document (or press Send to summarize)...'
-                      : 'Message LLMGuard or attach a document — PII is masked automatically...'
-                }
-              />
-
-              <button
-                className="send-btn"
-                type="submit"
-                disabled={sending || isChatFull || (!input.trim() && !attachedFile)}
-              >
-                <Send size={16} />
-              </button>
-            </div>
-          </form>
-
-          <div className="composer-hint">
-            Drag &amp; drop or click 📎 to attach PDF, DOCX, or TXT (≤ 5 MB). PII is masked locally before reaching the LLM.
-          </div>
-        </div>
-
-        {/* ── Document Preview Modal ── */}
+        {/* ── Document Full Preview Modal ── */}
         {previewModal && (
           <div
-            className="preview-modal-overlay"
+            className="modal-overlay"
             onClick={() => setPreviewModal(null)}
           >
-            <div className="preview-modal" onClick={(e) => e.stopPropagation()}>
-              <div className="preview-modal-header">
-                <h3>
-                  <FileText size={18} />
-                  Sanitized Document — {previewModal.filename}
-                </h3>
+            <div
+              ref={previewModalRef}
+              className="modal-card modal-wide"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="preview-modal-title"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-header">
+                <div className="modal-title-group">
+                  <h3 id="preview-modal-title">
+                    <FileText size={16} aria-hidden="true" />
+                    <span>Sanitized Document — {previewModal.filename}</span>
+                  </h3>
+                </div>
                 <button
                   className="icon-btn"
                   type="button"
+                  aria-label="Close preview"
                   onClick={() => setPreviewModal(null)}
                 >
-                  <X size={16} />
+                  <X size={16} aria-hidden="true" />
                 </button>
               </div>
-              <pre className="preview-modal-body">
-                {renderHighlightedText(previewModal.text)}
-              </pre>
+              <div className="modal-body-scroll">
+                <pre className="preview-modal-body">
+                  {renderHighlightedText(previewModal.text)}
+                </pre>
+              </div>
             </div>
           </div>
         )}
 
-        {/* ── Chat Limit Modal (Task 2) ── */}
+        {/* ── Chat Limit Modal ── */}
         {chatLimitModal.open && (
           <div
-            className="limit-modal-overlay"
+            className="modal-overlay"
             onClick={() => setChatLimitModal({ open: false, pendingAction: null })}
           >
-            <div className="limit-modal" onClick={(e) => e.stopPropagation()}>
-              <div className="limit-modal-header">
-                <div>
-                  <h3>
-                    <AlertTriangle size={18} />
-                    You've reached the limit of {usage.limit} chats
+            <div
+              ref={limitModalRef}
+              className="modal-card"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="limit-modal-title"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-header">
+                <div className="modal-title-group">
+                  <h3 id="limit-modal-title" className="danger-title">
+                    <AlertTriangle size={17} aria-hidden="true" />
+                    <span>You've reached the limit of {usage.limit} chats</span>
                   </h3>
-                  <p>Delete a chat to continue. Deleted chats can't be recovered.</p>
+                  <p className="modal-subtitle">
+                    Delete a chat to continue. Deleted chats can't be recovered.
+                  </p>
                 </div>
                 <button
                   className="icon-btn"
                   type="button"
+                  aria-label="Close dialog"
                   onClick={() => setChatLimitModal({ open: false, pendingAction: null })}
                 >
-                  <X size={14} />
+                  <X size={15} aria-hidden="true" />
                 </button>
               </div>
 
-              <div className="limit-modal-chats">
-                {conversations.map((c) => {
-                  const isOldest = oldestConversation && oldestConversation.id === c.id;
-                  return (
-                    <div
-                      key={c.id}
-                      className={`modal-chat-row ${isOldest ? 'oldest' : ''}`}
-                    >
-                      <span className="modal-chat-title" title={c.title}>
-                        {c.title}
-                      </span>
-                      {isOldest && <span className="oldest-badge">Oldest</span>}
-                      <button
-                        type="button"
-                        className="modal-chat-delete-btn"
-                        title="Delete this chat"
-                        onClick={() => handleModalDeleteChat(c.id)}
+              <div className="modal-body-scroll">
+                <div className="limit-modal-chats">
+                  {conversations.map((c) => {
+                    const isOldest = oldestConversation && oldestConversation.id === c.id;
+                    return (
+                      <div
+                        key={c.id}
+                        className={`modal-chat-row ${isOldest ? 'oldest' : ''}`}
                       >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  );
-                })}
+                        <span className="modal-chat-title" title={c.title}>
+                          {c.title}
+                        </span>
+                        {isOldest && <span className="oldest-badge">Oldest</span>}
+                        <button
+                          type="button"
+                          className="modal-chat-delete-btn"
+                          title="Delete this chat"
+                          aria-label={`Delete ${c.title}`}
+                          onClick={() => handleModalDeleteChat(c.id)}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
-              <div className="limit-modal-actions">
+              <div className="modal-footer">
                 <button
                   type="button"
-                  className="btn-cancel"
+                  className="btn-secondary"
                   onClick={() => setChatLimitModal({ open: false, pendingAction: null })}
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
-                  className="btn-delete-oldest"
+                  className="btn-danger"
                   onClick={handleDeleteOldestAndContinue}
                 >
                   Delete oldest and continue
