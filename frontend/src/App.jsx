@@ -15,6 +15,7 @@ import {
   MoreHorizontal,
   PanelLeft,
   Paperclip,
+  Pause,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -257,6 +258,14 @@ export default function App() {
   const mobileAvatarRef = useRef(null);
   const previewModalRef = useRef(null);
   const limitModalRef = useRef(null);
+  const abortControllerRef = useRef(null);
+  const pauseReasonRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     activeConversationIdRef.current = activeConversationId;
@@ -427,7 +436,19 @@ export default function App() {
     setExpandedTraces((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const abortInFlight = useCallback((reason = 'navigation') => {
+    if (abortControllerRef.current) {
+      pauseReasonRef.current = reason;
+      abortControllerRef.current.abort();
+    }
+  }, []);
+
+  const handlePauseResponse = useCallback(() => {
+    abortInFlight('user');
+  }, [abortInFlight]);
+
   const handleNewChat = () => {
+    abortInFlight('navigation');
     activeConversationIdRef.current = null;
     setActiveConversationId(null);
     setActiveTab('chat');
@@ -446,6 +467,7 @@ export default function App() {
     setActiveTab('chat');
     setMobileMenuOpen(false);
     if (convId === activeConversationIdRef.current) return;
+    abortInFlight('navigation');
     activeConversationIdRef.current = convId;
     setActiveConversationId(convId);
     setAttachedFile(null);
@@ -546,6 +568,7 @@ export default function App() {
   };
 
   const handleWipeSession = async () => {
+    abortInFlight('navigation');
     setWiping(true);
     const sessionToWipe = activeConversationId || 's1';
     try {
@@ -564,6 +587,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    abortInFlight('navigation');
     setFooterMenuOpen(false);
     setMobileUserMenuOpen(false);
     setConversations([]);
@@ -704,11 +728,18 @@ export default function App() {
       },
     ]);
 
+    abortInFlight('navigation');
+    pauseReasonRef.current = null;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setSending(true);
     try {
       if (fileToSend) {
         const sessionId = activeConversationId || crypto.randomUUID();
-        const data = await uploadDocument(sessionId, fileToSend, trimmed, true);
+        const data = await uploadDocument(sessionId, fileToSend, trimmed, true, {
+          signal: controller.signal,
+        });
         const totalEntities = data.entities_found + (data.question_entities_found || 0);
         const combinedCounts = mergeEntityCounts(
           data.entity_counts,
@@ -742,7 +773,9 @@ export default function App() {
       } else {
         const currentConvId = activeConversationIdRef.current;
         const sessionId = currentConvId || crypto.randomUUID();
-        const data = await sendChat(sessionId, trimmed, currentConvId);
+        const data = await sendChat(sessionId, trimmed, currentConvId, {
+          signal: controller.signal,
+        });
 
         if (data.conversation_id && !currentConvId) {
           activeConversationIdRef.current = data.conversation_id;
@@ -809,6 +842,20 @@ export default function App() {
             text: err.message,
           },
         ]);
+      } else if (err?.name === 'AbortError') {
+        const wasUserPause = pauseReasonRef.current === 'user';
+        pauseReasonRef.current = null;
+        if (wasUserPause) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: crypto.randomUUID(),
+              role: 'paused',
+              text: 'Response paused before the model finished replying.',
+              retryText: !fileToSend && trimmed ? trimmed : null,
+            },
+          ]);
+        }
       } else {
         setMessages((prev) => [
           ...prev,
@@ -820,7 +867,10 @@ export default function App() {
         ]);
       }
     } finally {
-      setSending(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setSending(false);
+      }
     }
   };
 
@@ -1364,9 +1414,11 @@ export default function App() {
                         ? 'You'
                         : m.role === 'blocked'
                           ? 'Policy Engine'
-                          : m.role === 'error'
-                            ? 'Error'
-                            : 'LLMGuard'}
+                          : m.role === 'paused'
+                            ? 'Paused'
+                            : m.role === 'error'
+                              ? 'Error'
+                              : 'LLMGuard'}
                     </span>
 
                     {m.role === 'user' ? (
@@ -1389,6 +1441,20 @@ export default function App() {
                           <div className="policy-notice-title">Blocked by Privacy Policy (403)</div>
                           <div className="policy-notice-desc">{m.text}</div>
                         </div>
+                      </div>
+                    ) : m.role === 'paused' ? (
+                      <div className="paused-notice" role="status">
+                        <Pause size={14} aria-hidden="true" />
+                        <span>{m.text}</span>
+                        {m.retryText && (
+                          <button
+                            type="button"
+                            className="paused-retry-btn"
+                            onClick={() => void sendMessageOrDocument(m.retryText)}
+                          >
+                            Retry
+                          </button>
+                        )}
                       </div>
                     ) : m.role === 'error' ? (
                       <div className="inline-msg-error" role="alert">
@@ -1597,14 +1663,26 @@ export default function App() {
                       }
                     />
 
-                    <button
-                      className="send-btn"
-                      type="submit"
-                      aria-label="Send message"
-                      disabled={sending || isChatFull || (!input.trim() && !attachedFile)}
-                    >
-                      <ArrowUp size={17} aria-hidden="true" />
-                    </button>
+                    {sending ? (
+                      <button
+                        className="send-btn pause-btn"
+                        type="button"
+                        aria-label="Pause response"
+                        title="Pause response"
+                        onClick={handlePauseResponse}
+                      >
+                        <Pause size={16} aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <button
+                        className="send-btn"
+                        type="submit"
+                        aria-label="Send message"
+                        disabled={isChatFull || (!input.trim() && !attachedFile)}
+                      >
+                        <ArrowUp size={17} aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                 </form>
 

@@ -22,6 +22,7 @@ Never sends raw/unsanitized prompts to the LLM.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -663,6 +664,19 @@ async def chat(request: ChatRequest, user: User = Depends(require_user)):
             )
             response.raise_for_status()
             ollama_data = response.json()
+        except asyncio.CancelledError:
+            if (
+                history
+                and history[-1].get("role") == "user"
+                and history[-1].get("content") == sanitized_message
+            ):
+                history.pop()
+            logger.info(
+                "session=%s turn=%d cancelled by client",
+                scoped_session_id,
+                turn_number,
+            )
+            raise
         except httpx.ConnectError:
             raise HTTPException(
                 status_code=503,

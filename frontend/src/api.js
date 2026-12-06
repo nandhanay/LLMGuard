@@ -71,7 +71,7 @@ export async function fetchHealth() {
   return res.json();
 }
 
-export async function sendChat(sessionId, message, conversationId = null) {
+export async function sendChat(sessionId, message, conversationId = null, options = {}) {
   const payload = { session_id: sessionId, message };
   if (conversationId) {
     payload.conversation_id = conversationId;
@@ -81,6 +81,7 @@ export async function sendChat(sessionId, message, conversationId = null) {
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    signal: options.signal,
   });
 
   const data = await res.json().catch(() => ({}));
@@ -111,7 +112,7 @@ export async function sendChat(sessionId, message, conversationId = null) {
   return data;
 }
 
-export async function uploadDocument(sessionId, file, question = '', analyze = true) {
+export async function uploadDocument(sessionId, file, question = '', analyze = true, options = {}) {
   const formData = new FormData();
   formData.append('file', file);
   formData.append('session_id', sessionId);
@@ -124,6 +125,7 @@ export async function uploadDocument(sessionId, file, question = '', analyze = t
     method: 'POST',
     credentials: 'include',
     body: formData,
+    signal: options.signal,
   });
 
   const data = await res.json().catch(() => ({}));
