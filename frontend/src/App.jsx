@@ -39,6 +39,7 @@ import {
   uploadDocument,
 } from './api';
 import { useAuthContext } from './auth/useAuth';
+import AuditDashboard from './components/AuditDashboard';
 import Logo from './components/Logo';
 import { getStoredTheme, setStoredTheme } from './styles/theme';
 import './App.css';
@@ -856,7 +857,14 @@ export default function App() {
   const userDisplayName = user?.name || user?.email?.split('@')[0] || 'Developer';
   const userInitial = userDisplayName.charAt(0).toUpperCase();
   const activeChat = conversations.find((c) => c.id === activeConversationId);
-  const activeTitle = activeTab === 'documents' ? 'Documents' : activeChat ? activeChat.title : 'New chat';
+  const activeTitle =
+    activeTab === 'documents'
+      ? 'Documents'
+      : activeTab === 'audit'
+        ? 'Security & Audit'
+        : activeChat
+          ? activeChat.title
+          : 'New chat';
   const usagePercent = Math.min(100, Math.round((usage.count / (usage.limit || 20)) * 100));
 
   const renderThemeSelector = () => (
@@ -1239,6 +1247,15 @@ export default function App() {
               >
                 Documents
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'audit'}
+                className={`tab-btn ${activeTab === 'audit' ? 'active' : ''}`}
+                onClick={() => setActiveTab('audit')}
+              >
+                Security &amp; Audit
+              </button>
             </div>
 
             <div className="health-indicator" title={healthError ? 'Gateway offline' : health?.ollama_model || 'Gateway status'}>
@@ -1597,6 +1614,8 @@ export default function App() {
               </div>
             </div>
           </>
+        ) : activeTab === 'audit' ? (
+          <AuditDashboard />
         ) : (
           /* ── Documents Tab ── */
           <div className="docs-scroll" role="tabpanel" aria-label="Documents">

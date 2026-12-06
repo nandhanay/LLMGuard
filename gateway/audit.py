@@ -51,6 +51,7 @@ class AuditLogger:
     def __init__(self, log_path: str | Path = "logs/audit.jsonl"):
         self.log_path = Path(log_path)
         self._lock = threading.Lock()
+        self._memory_events: list[dict[str, Any]] = []
         if self.log_path != Path(":memory:"):
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -88,7 +89,10 @@ class AuditLogger:
             **payload,
         }
 
-        if self.log_path != Path(":memory:"):
+        if self.log_path == Path(":memory:"):
+            with self._lock:
+                self._memory_events.append(record)
+        else:
             line = json.dumps(record) + "\n"
             with self._lock:
                 with open(self.log_path, "a", encoding="utf-8") as f:
@@ -98,7 +102,14 @@ class AuditLogger:
 
     def read_events(self, session_id: Optional[str] = None) -> list[dict[str, Any]]:
         """Read recorded audit events (optionally filtered by session)."""
-        if self.log_path == Path(":memory:") or not self.log_path.exists():
+        if self.log_path == Path(":memory:"):
+            with self._lock:
+                events = list(self._memory_events)
+            if session_id is None:
+                return events
+            return [e for e in events if e.get("session_id") == session_id]
+
+        if not self.log_path.exists():
             return []
 
         events = []
@@ -114,3 +125,93 @@ class AuditLogger:
                     except json.JSONDecodeError:
                         continue
         return events
+
+    def get_analytics(
+        self,
+        limit: int = 50,
+        session_prefix: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Aggregate zero-PII security analytics and recent audit feed.
+
+        Never exposes raw prompt/response keys (strips FORBIDDEN_KEYS defensively).
+        """
+        events = self.read_events()
+        if session_prefix or user_id:
+            events = [
+                e for e in events
+                if (session_prefix and str(e.get("session_id", "")).startswith(session_prefix))
+                or (user_id and e.get("user_id") == user_id)
+            ]
+
+        scan_types = {"chat_turn", "document_upload", "document_question", "request_blocked"}
+        total_prompts_scanned = 0
+        total_pii_masked = 0
+        total_entities_detected = 0
+        policy_blocks = 0
+        latencies: list[float] = []
+        entity_totals: dict[str, int] = {}
+
+        sanitized_events: list[dict[str, Any]] = []
+
+        for record in events:
+            ev_type = str(record.get("event_type", "unknown"))
+            if ev_type in scan_types:
+                total_prompts_scanned += 1
+
+            if ev_type == "request_blocked":
+                policy_blocks += 1
+
+            found = int(record.get("entities_found", 0) or 0)
+            replaced = record.get("entities_replaced")
+            total_entities_detected += found
+
+            if ev_type in ("chat_turn", "document_upload", "document_question"):
+                total_pii_masked += int(replaced if replaced is not None else found)
+
+            proc_ms = record.get("processing_time_ms")
+            if isinstance(proc_ms, (int, float)):
+                latencies.append(float(proc_ms))
+
+            ev_entity_types = record.get("entity_types")
+            if isinstance(ev_entity_types, dict):
+                for etype, count in ev_entity_types.items():
+                    if isinstance(count, (int, float)):
+                        entity_totals[str(etype)] = entity_totals.get(str(etype), 0) + int(count)
+
+            # Defensive strip of any forbidden keys before surfacing to UI
+            safe_record = {
+                k: v for k, v in record.items()
+                if str(k).lower() not in self.FORBIDDEN_KEYS
+            }
+            sanitized_events.append(safe_record)
+
+        avg_latency_ms = round(sum(latencies) / len(latencies), 1) if latencies else 0.0
+
+        total_type_hits = sum(entity_totals.values())
+        entity_breakdown = [
+            {
+                "entity_type": etype,
+                "count": count,
+                "percentage": round((count / total_type_hits) * 100, 1) if total_type_hits > 0 else 0.0,
+            }
+            for etype, count in sorted(
+                entity_totals.items(), key=lambda item: (-item[1], item[0])
+            )
+        ]
+
+        # Return newest events first, capped at limit
+        recent_events = list(reversed(sanitized_events[-limit:])) if limit > 0 else []
+
+        return {
+            "total_prompts_scanned": total_prompts_scanned,
+            "total_pii_masked": total_pii_masked,
+            "total_entities_detected": total_entities_detected,
+            "policy_blocks": policy_blocks,
+            "avg_latency_ms": avg_latency_ms,
+            "entity_breakdown": entity_breakdown,
+            "recent_events": recent_events,
+            "total_log_entries": len(sanitized_events),
+            "forbidden_keys_blocked": sorted(self.FORBIDDEN_KEYS),
+        }

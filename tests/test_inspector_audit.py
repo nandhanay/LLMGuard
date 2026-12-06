@@ -154,3 +154,64 @@ class TestAuditLogger:
                 data={"original_value": "Rahul Sharma"},
             )
 
+    def test_memory_logger_reads_events(self):
+        """In-memory AuditLogger should retain events for analytics queries."""
+        mem_logger = AuditLogger(":memory:")
+        mem_logger.log_event("chat_turn", "s1", {"entities_found": 1, "entities_replaced": 1})
+        events = mem_logger.read_events("s1")
+        assert len(events) == 1
+        assert events[0]["entities_found"] == 1
+
+    def test_get_analytics_aggregates_metrics(self, audit_logger: AuditLogger):
+        """get_analytics should aggregate counts, breakdown percentages, and latency."""
+        audit_logger.log_event(
+            "chat_turn",
+            "user1:conv1",
+            {
+                "entities_found": 2,
+                "entities_replaced": 2,
+                "entity_types": {"PERSON": 1, "EMAIL_ADDRESS": 1},
+                "processing_time_ms": 20.0,
+                "is_safe": True,
+            },
+        )
+        audit_logger.log_event(
+            "document_upload",
+            "user1:conv1",
+            {
+                "entities_found": 2,
+                "entities_replaced": 2,
+                "entity_types": {"PERSON": 1, "IN_PAN": 1},
+                "processing_time_ms": 40.0,
+            },
+        )
+        audit_logger.log_event(
+            "request_blocked",
+            "user2:conv2",
+            {
+                "entities_found": 1,
+                "entity_types": {"CREDIT_CARD": 1},
+                "processing_time_ms": 6.0,
+                "is_safe": False,
+            },
+        )
+
+        summary = audit_logger.get_analytics(limit=10)
+        assert summary["total_prompts_scanned"] == 3
+        assert summary["total_pii_masked"] == 4
+        assert summary["policy_blocks"] == 1
+        assert summary["avg_latency_ms"] == 22.0
+        assert len(summary["recent_events"]) == 3
+        # Newest first
+        assert summary["recent_events"][0]["event_type"] == "request_blocked"
+
+        breakdown = {item["entity_type"]: item for item in summary["entity_breakdown"]}
+        assert breakdown["PERSON"]["count"] == 2
+        assert breakdown["PERSON"]["percentage"] == 40.0
+        assert breakdown["CREDIT_CARD"]["count"] == 1
+
+        # User-scoped prefix filtering
+        user1_summary = audit_logger.get_analytics(limit=10, session_prefix="user1:")
+        assert user1_summary["total_prompts_scanned"] == 2
+        assert user1_summary["policy_blocks"] == 0
+

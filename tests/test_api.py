@@ -351,4 +351,79 @@ class TestUploadEndpoint:
         assert "Rahul Sharma" in data["answer"]
 
 
+# ── Security & Audit Analytics ───────────────────────────────
+
+class TestAuditAnalyticsEndpoint:
+    """Test GET /audit/analytics endpoint and zero-PII guarantees."""
+
+    def test_audit_analytics_empty(self, client: TestClient):
+        resp = client.get("/audit/analytics")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total_prompts_scanned"] == 0
+        assert data["total_pii_masked"] == 0
+        assert data["policy_blocks"] == 0
+        assert data["avg_latency_ms"] == 0.0
+        assert data["entity_breakdown"] == []
+        assert data["recent_events"] == []
+        assert "prompt" in data["forbidden_keys_blocked"]
+
+    @patch("httpx.AsyncClient.post")
+    def test_audit_analytics_tracks_activity_without_pii(self, mock_post, client: TestClient):
+        mock_post.return_value = mock_ollama_response("Hello PERSON_1!")
+
+        # 1. Chat turn with PII
+        chat_resp = client.post(
+            "/chat",
+            json={
+                "session_id": "s_audit",
+                "message": "My name is Rahul Sharma and email is rahul@test.com",
+            },
+        )
+        assert chat_resp.status_code == 200
+
+        # 2. Policy block (403)
+        block_resp = client.post(
+            "/chat",
+            json={
+                "session_id": "s_audit",
+                "message": "Charge card 4111-1111-1111-1111 now.",
+            },
+        )
+        assert block_resp.status_code == 403
+
+        # 3. Document upload
+        up_resp = client.post(
+            "/upload",
+            files={"file": ("memo.txt", b"PAN AADPE7873B for Priya Sharma.", "text/plain")},
+            data={"session_id": "s_audit"},
+        )
+        assert up_resp.status_code == 200
+
+        resp = client.get("/audit/analytics")
+        assert resp.status_code == 200
+        data = resp.json()
+
+        assert data["total_prompts_scanned"] == 3
+        assert data["total_pii_masked"] >= 3
+        assert data["policy_blocks"] == 1
+        assert data["avg_latency_ms"] >= 0
+        assert len(data["recent_events"]) == 3
+
+        entity_types = {item["entity_type"] for item in data["entity_breakdown"]}
+        assert "PERSON" in entity_types
+        assert "CREDIT_CARD" in entity_types
+
+        # Strict Zero-PII check across serialized payload
+        serialized = str(data)
+        assert "Rahul Sharma" not in serialized
+        assert "rahul@test.com" not in serialized
+        assert "4111-1111-1111-1111" not in serialized
+        assert "AADPE7873B" not in serialized
+        for ev in data["recent_events"]:
+            assert "prompt" not in ev
+            assert "message" not in ev
+            assert "text" not in ev
+
+
 

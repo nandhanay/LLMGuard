@@ -321,3 +321,22 @@ export async function deleteConversation(conversationId) {
   return data;
 }
 
+// ── Audit Analytics API ────────────────────────────────────────
+
+export async function fetchAuditAnalytics(limit = 50) {
+  const res = await fetch(`${API_BASE}/audit/analytics?limit=${encodeURIComponent(limit)}`, {
+    credentials: 'include',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401) handle401();
+    throw new GatewayError(
+      data.detail || 'Failed to load security audit analytics',
+      res.status,
+      'AUDIT_ANALYTICS_ERROR',
+      data
+    );
+  }
+  return data;
+}
+

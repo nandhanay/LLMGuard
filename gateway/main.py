@@ -22,6 +22,7 @@ Never sends raw/unsanitized prompts to the LLM.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -29,7 +30,7 @@ import uuid
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from dotenv import load_dotenv
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -388,6 +389,25 @@ class SessionDeleteResponse(BaseModel):
     history_cleared: bool
 
 
+class EntityBreakdownItem(BaseModel):
+    entity_type: str
+    count: int
+    percentage: float
+
+
+class AuditAnalyticsResponse(BaseModel):
+    total_prompts_scanned: int
+    total_pii_masked: int
+    total_entities_detected: int
+    policy_blocks: int
+    avg_latency_ms: float
+    entity_breakdown: list[EntityBreakdownItem]
+    recent_events: list[dict[str, Any]]
+    total_log_entries: int
+    forbidden_keys_blocked: list[str]
+    benchmark_summary: Optional[dict[str, Any]] = None
+
+
 # ── Application Lifespan ──────────────────────────────────────
 
 @asynccontextmanager
@@ -563,12 +583,17 @@ async def chat(request: ChatRequest, user: User = Depends(require_user)):
         logger.warning("session=%s turn=%d BLOCKED: %s", scoped_session_id, turn_number, decision.block_reason)
         audit_logger = getattr(app.state, "audit_logger", None)
         if audit_logger:
+            blocked_counts: dict[str, int] = {}
+            for d in initial_detections:
+                blocked_counts[d.entity_type] = blocked_counts.get(d.entity_type, 0) + 1
             audit_logger.log_event(
                 event_type="request_blocked",
                 session_id=scoped_session_id,
                 data={
                     "turn": turn_number,
                     "entities_found": len(initial_detections),
+                    "entity_types": blocked_counts,
+                    "processing_time_ms": round((time.perf_counter() - t_start) * 1000, 1),
                     "is_safe": False,
                 },
             )
@@ -925,6 +950,23 @@ async def upload_document(
         q_detections = detector.detect(raw_question)
         q_decision = policy.evaluate(q_detections)
         if q_decision.is_blocked:
+            audit_logger = getattr(app.state, "audit_logger", None)
+            if audit_logger:
+                q_blocked_counts: dict[str, int] = {}
+                for d in q_detections:
+                    q_blocked_counts[d.entity_type] = q_blocked_counts.get(d.entity_type, 0) + 1
+                audit_logger.log_event(
+                    event_type="request_blocked",
+                    session_id=session_id,
+                    data={
+                        "user_id": user.id,
+                        "turn": turn_number,
+                        "entities_found": len(q_detections),
+                        "entity_types": q_blocked_counts,
+                        "processing_time_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                        "is_safe": False,
+                    },
+                )
             raise HTTPException(status_code=403, detail=q_decision.block_reason)
 
         q_sanitization = transformer.sanitize(
@@ -977,10 +1019,12 @@ async def upload_document(
             event_type="document_upload",
             session_id=session_id,
             data={
+                "user_id": user.id,
                 "doc_id": doc_id,
                 "filename_ext": suffix,
                 "original_length": len(raw_text),
                 "entities_found": sanitization.entities_found,
+                "entities_replaced": sanitization.entities_replaced,
                 "entity_types": entity_counts,
                 "processing_time_ms": round(elapsed_ms, 1),
             },
@@ -1040,6 +1084,24 @@ async def ask_uploaded_document(doc_id: str, request: DocQuestionRequest, user: 
         session_id=doc.session_id,
     )
     elapsed_ms = (time.perf_counter() - t_start) * 1000
+
+    audit_logger: Optional[AuditLogger] = getattr(app.state, "audit_logger", None)
+    if audit_logger:
+        q_summary = q_san.get_audit_summary()
+        audit_logger.log_event(
+            event_type="document_question",
+            session_id=doc.session_id,
+            data={
+                "user_id": user.id,
+                "doc_id": doc.doc_id,
+                "entities_found": q_san.entities_found,
+                "entities_replaced": q_san.entities_replaced,
+                "entity_types": q_summary["entity_types"],
+                "processing_time_ms": round(elapsed_ms, 1),
+                "is_safe": True,
+            },
+        )
+
     return DocQuestionResponse(
         doc_id=doc.doc_id,
         session_id=doc.session_id,
@@ -1153,3 +1215,56 @@ async def delete_session(session_id: str):
         mappings_deleted=deleted,
         history_cleared=history_existed,
     )
+
+
+# ── GET /audit/analytics ──────────────────────────────────────
+
+def _load_eval_benchmark_summary() -> Optional[dict[str, Any]]:
+    """Read summary metrics from data/evaluation_report.json if present."""
+    report_path = _REPO_ROOT / "data" / "evaluation_report.json"
+    if not report_path.is_file():
+        return None
+    try:
+        with open(report_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        leakage = raw.get("leakage", {})
+        consistency = raw.get("consistency", {})
+        latency = raw.get("latency", {})
+        detection = raw.get("detection", {})
+        return {
+            "dataset": raw.get("dataset"),
+            "conversations_evaluated": raw.get("conversations_evaluated"),
+            "total_turns": raw.get("total_turns"),
+            "leakage_rate": leakage.get("leakage_rate"),
+            "leaked_entities": leakage.get("leaked_entities"),
+            "total_entities": leakage.get("total_entities"),
+            "consistency_rate": consistency.get("consistency_rate"),
+            "mean_ms": latency.get("mean_ms"),
+            "p50_ms": latency.get("p50_ms"),
+            "p95_ms": latency.get("p95_ms"),
+            "per_entity_type": detection.get("per_entity_type", {}),
+        }
+    except Exception as e:
+        logger.warning("Could not parse evaluation_report.json: %s", e)
+        return None
+
+
+@app.get("/audit/analytics", response_model=AuditAnalyticsResponse)
+async def get_audit_analytics(
+    limit: int = 50,
+    user: User = Depends(require_user),
+):
+    """
+    Return aggregated zero-PII security analytics and recent audit log entries.
+    """
+    clamped_limit = max(1, min(limit, 200))
+    audit_logger: AuditLogger = getattr(app.state, "audit_logger", None) or AuditLogger()
+    session_prefix = f"{user.id}:" if is_auth_enabled() else None
+
+    analytics = audit_logger.get_analytics(
+        limit=clamped_limit,
+        session_prefix=session_prefix,
+        user_id=user.id if is_auth_enabled() else None,
+    )
+    analytics["benchmark_summary"] = _load_eval_benchmark_summary()
+    return AuditAnalyticsResponse(**analytics)
